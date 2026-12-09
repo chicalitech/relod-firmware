@@ -1,4 +1,4 @@
-# Relod v8.0.0 — battery and lid qualification candidate
+# Relod SparkFun firmware
 
 This is a separate SparkFun Thing Plus ESP32-C6 project. v7 and the repository's
 production XIAO sketch are unchanged. Open **this folder** with the VS Code
@@ -176,6 +176,40 @@ c++ -std=c++17 -Wall -Wextra -Werror -I include tests/power_policy_test.cpp -o p
 `../scripts/check` can be run with this project as the current directory and
 the compatible `C:\pio\penv\Scripts` Core on PATH. It builds the current project.
 
+## v8.1 serial health diagnostics
+
+The existing SparkFun project builds v8.1.0. At 115200 baud, the production
+build prints `Health:` at reset and whenever a recorded result changes.
+`unchecked` means the subsystem has not been exercised since reset. Intentional
+skips preserve the previous result across deep sleep. For example, a tilted lid
+can skip ranging without clearing a previous ToF fault, and unchanged screen
+content doesn't clear a display fault.
+
+- `epd=busy_cleared` means BUSY asserted during the update and returned to its idle level before
+  the timeout. It cannot confirm the final image. `no_busy_seen` means the
+  driver didn't observe an assertion during the update. `busy_timeout` retains
+  the existing 24-hour refresh backoff.
+- `tof` describes the range attempt. `tof_power` reports stop and sleep
+  commands separately. `lid_unstable` describes an interrupted attempt,
+  while `lid` reports the accelerometer's own health.
+- `climate` and `gauge` distinguish missing devices from invalid readings.
+  `charger=unclassified` means the charger pin readings were ambiguous.
+- `motion` reports the last attempted wake configuration. `wifi`, `clock`
+  and `ota` report their last attempted outcome; a scheduled skip leaves it
+  unchanged. The POST and Sleep logs still report HTTP and wake timing.
+
+`sparkfun_c6_debug` adds a summary on every wake, display update/skip details,
+ToF zone counts, and cached climate age when a read returns invalid values.
+Production diagnostics do not add sensor transactions, display refreshes,
+radio use, flash writes, or wakeups.
+
+Bench test over USB with the lid closed and still. Capture a healthy reset,
+then unplug one peripheral at a time with power off and reset again. Verify
+that the health line identifies the affected subsystem, and restore that
+peripheral before testing the next one. For e-ink, test both a healthy refresh
+and a disconnected BUSY line; a returned driver call alone doesn't verify
+the image. Confirm skipped checks preserve the last result on a later wake.
+
 ## Staged hardware validation / rollout plan
 
 1. Build and run host policy tests. Check a single unit over USB with OTA metadata
@@ -338,3 +372,99 @@ time for hardware verification. `sparkfun_c6_debug` adds startup time to attach 
 After flashing, let the lid qualify closed, then lift/tilt it and return it flat.
 Verify a new timestamp, no repeated events while held tilted, and another event
 on a second opening. Hardware confirmation of this change is still required.
+
+## Display personalization
+
+Firmware 8.2.0 renders three presets: `coffee_label`, `kitchen_dashboard`,
+and `shelf_tag`. The default is Coffee label with the Wi-Fi name hidden.
+The displayed name and coffee text are separate from the device's MAC,
+Wi-Fi credentials and firmware profile. The C/F selection changes the
+screen only; temperature telemetry stays in Celsius and RH remains percent.
+The color target uses yellow accents and red low-battery text, while the
+monochrome target keeps readable black-and-white layouts.
+
+The planned device contract is a certificate-verified
+`POST https://relod.fly.dev/device/display-settings/check-in`, authenticated
+by a device-bound bearer credential in the ESP32 Preferences namespace
+`display-prefs`, key `token`. A credential must be provisioned through a
+trusted path before the firmware contacts the endpoint. Credentials are
+never embedded in the firmware or sent on the legacy measurement request.
+
+The request includes `device_id`, `stored_revision`, and
+`displayed_revision`. Revisions are nonnegative integers; zero means no
+server snapshot or no acknowledged display update, respectively. A server
+must verify that the credential authorizes this specific device. It returns
+HTTP 204 when the device already has the latest snapshot, or HTTP 200 with
+the complete versioned snapshot. Example:
+
+```json
+{
+  "schema_version": 1,
+  "revision": 1,
+  "display_name": "Pantry Coffee",
+  "coffee_label": "Ethiopia Guji Natural",
+  "show_wifi_name": false,
+  "temperature_unit": "F",
+  "layout": "shelf_tag"
+}
+```
+
+Display name and coffee text accept 36 and 72 printable ASCII characters
+respectively. An empty display name restores the RELOD device suffix; an
+empty coffee label shows “Coffee not set”. The current panel fonts use ASCII,
+so the service should transliterate names before sending them to the device.
+Older firmware omits this request entirely.
+
+The firmware uses the last valid snapshot in deep sleep and saves only
+newer revisions to flash. It checks on an existing scheduled reporting or
+cold-boot Wi-Fi session if the clock, credentials, and time budget allow it.
+No extra wakes or Wi-Fi joins are scheduled. The displayed revision is
+reported only after BUSY clears during a normal render. This confirms
+controller response, while the visible image still requires a bench check.
+
+## Adafruit #6373 replacement display (JD79661)
+
+Use **`sparkfun_c6_jd79661`** for the [Adafruit 2.13-inch quad-color panel](https://www.adafruit.com/product/6373).
+The existing `sparkfun_c6` targets still select the old MFGN grayscale panel.
+The installed Adafruit EPD 4.6.13 library already includes its
+`ThinkInk_213_Quadcolor_AJHE5` driver; no library upgrade is required.
+
+```powershell
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m platformio run -e sparkfun_c6_jd79661
+# Extra serial diagnostics, same replacement panel:
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m platformio run -e sparkfun_c6_jd79661_debug
+```
+
+Run from this project folder. Building does not upload. The release app is
+`.pio/build/sparkfun_c6_jd79661/firmware.bin`; use the named environment when
+performing a later USB upload so PlatformIO also supplies the matching bootloader
+and partitions. Do not select the old `sparkfun_c6` upload task for this panel.
+
+The new target initializes quad-color mode, keeps the current black/white Relod
+screen, and uses rotation 1 for a 250 x 122 landscape canvas. If the physical
+mount is upside down, rotation 3 is the other landscape orientation. Rotation 2
+would make this controller's canvas portrait and clip the existing UI.
+BUSY is LOW while working and HIGH while idle. Each BUSY wait is bounded at
+30 seconds to accommodate the vendor driver's 13-second nominal refresh delay.
+A timeout still triggers the existing 24-hour backoff; reset clears it.
+Full refresh and `display(true)` sleep are retained, as is skipping unchanged
+content. Quad-color refresh is slower even when only black and white are drawn.
+
+Wiring remains MOSI=4, SCK=19, CS=5, DC=17, RESET=16, BUSY=18, SRAM CS unused.
+This is a bare 24-pin FPC panel: it needs a compatible e-paper driver breakout
+(such as the Adafruit ThinkInk/eInk breakout named on the product page), not a
+ribbon wired straight to ESP32 GPIO. Verify the actual adapter supports this
+panel before powering it. The GPIO9 soldered-test target selects the old panel.
+
+The embedded hardware profile is `relod-6514-jd79661-v1`. Existing
+`relod-6514-v1` OTA metadata is rejected by the existing profile check. The
+production packager intentionally continues to reject this replacement-panel
+build; use USB for initial validation, with a separate release/OTA change only
+after the hardware is verified. No version bump or fleet promotion is included.
+
+Before relying on it, verify the full screen and all four corners, orientation,
+readability, and `epd=busy_cleared` after a real refresh. Then check unchanged
+content skips refresh and deep-sleep/wake still refreshes changed content.
+With a bench fixture holding BUSY LOW, verify the bounded timeout and backoff;
+HIGH throughout a refresh should report `no_busy_seen`, not a proven good image.
+These are required physical checks; a successful compilation cannot prove them.

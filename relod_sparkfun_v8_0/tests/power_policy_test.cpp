@@ -1,4 +1,6 @@
+#include "display_preferences.h"
 #include "power_policy.h"
+#include "health.h"
 #include "ota_policy.h"
 #include <cassert>
 #include <cstdio>
@@ -138,5 +140,36 @@ int main() {
   assert(queue.count == 4 && queue.dropped == 1 && queue.items[0] == 2);
   queue.pop();
   assert(queue.count == 3 && queue.items[0] == 3);
-  std::puts("PASS: lid qualification, stability, sleep policy, HTTP outcomes, OTA metadata, queue retention");
+  relod::HealthSnapshot lastHealth{}, disconnected{}, skipped{}, recovered{};
+  disconnected.set(relod::Subsystem::Epd, relod::Health::NoBusySeen);
+  disconnected.set(relod::Subsystem::Tof, relod::Health::InitFailed);
+  assert(lastHealth.merge(disconnected)); // Emit the new faults.
+  assert(!lastHealth.merge(disconnected)); // Identical faults don't trigger another log.
+  assert(!lastHealth.merge(skipped));
+  assert(lastHealth.get(relod::Subsystem::Epd) == relod::Health::NoBusySeen);
+  recovered.set(relod::Subsystem::Epd, relod::Health::BusyCleared);
+  assert(lastHealth.merge(recovered));
+  assert(lastHealth.get(relod::Subsystem::Tof) == relod::Health::InitFailed);
+
+  auto displayPreferences = relod::defaultDisplayPreferences();
+  assert(displayPreferences.revision == 0 && !displayPreferences.showWifiName);
+  assert(relod::readDisplayLayout("shelf_tag", displayPreferences.layout));
+  assert(displayPreferences.layout == relod::DisplayLayout::ShelfTag);
+  assert(!relod::readDisplayLayout("invented_layout", displayPreferences.layout));
+  assert(displayPreferences.layout == relod::DisplayLayout::ShelfTag);
+  assert(relod::copyDisplayText("Kitchen Coffee", 14, displayPreferences.name));
+  assert(!relod::copyDisplayText("bad\rname", 8, displayPreferences.name));
+  assert(!relod::copyDisplayText("bad\0name", 8, displayPreferences.name));
+  assert(!relod::copyDisplayText("too-long", sizeof(displayPreferences.name), displayPreferences.name));
+  assert(std::strcmp(displayPreferences.name, "Kitchen Coffee") == 0);
+  assert(relod::copyDisplayText("", 0, displayPreferences.coffee));
+  assert(displayPreferences.coffee[0] == '\0');
+  assert(!relod::validDisplayCredential("short", 5));
+  assert(!relod::validDisplayCredential("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", 32));
+  assert(relod::validDisplayCredential("012345678901234567890123456789ab", 32));
+  assert(relod::displayTemperature(0.0f, 'F') == 32.0f);
+  assert(relod::displayTemperature(20.0f, 'F') == 68.0f);
+  assert(relod::displayTemperature(-10.0f, 'C') == -10.0f);
+
+  std::puts("PASS: lid, sleep, network, queue, health and display preferences");
 }

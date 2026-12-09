@@ -1,4 +1,4 @@
-// Relod v8: qualify lid orientation before ranging, report briefly, then sleep.
+// Relod SparkFun firmware: qualify lid orientation before ranging, report briefly, then sleep.
 //
 // Wake-cycle overview (setup() is the main workflow; loop() is normally unused):
 //   Charger change -> update battery/display -> resume the existing sleep deadline.
@@ -32,6 +32,8 @@
 #include <mbedtls/sha256.h>
 #include <time.h>
 #include <type_traits>
+#include "display_preferences.h"
+#include "health.h"
 #include "power_policy.h"
 #include "release_identity.h"
 #include "ota_policy.h"
@@ -42,11 +44,15 @@ extern const char otaRoots[] asm("_binary_certs_ota_roots_pem_start");
 constexpr char kVersion[] = RELOD_FIRMWARE_VERSION;
 constexpr char kMeasurementUrl[] = "https://relod.fly.dev/measurement";
 constexpr char kMetadataUrl[] = "https://relod.fly.dev/latest_firmware";
+constexpr char kDisplaySettingsUrl[] = "https://relod.fly.dev/device/display-settings/check-in";
+constexpr char kDisplayPreferencesNamespace[] = "display-prefs";
+constexpr uint32_t kDisplaySettingsBudgetMs = 9000;
+constexpr size_t kDisplaySettingsMaxBytes = 768;
 constexpr char kTimeZone[] = "PST8PDT,M3.2.0,M11.1.0";
 constexpr uint64_t kDayMs = 24ULL * 60 * 60 * 1000;
 constexpr uint32_t kNetworkBudgetMs = 30000;
 constexpr uint32_t kGateWaitMs = 2000;
-constexpr uint32_t kRtcMagic = 0x524C0804;
+constexpr uint32_t kRtcMagic = 0x524C0806;
 constexpr uint8_t kMinValidZones = 8;
 constexpr int kMotionPin = 3;
 constexpr int kChargerYellowPin = 2;
@@ -75,19 +81,58 @@ constexpr relod::LidConfig kLidConfig{
 // --- Display driver: keep a disconnected or stuck panel from blocking sleep ---
 // The installed driver has an unbounded BUSY loop. Bound it without patching
 // a downloaded library; later waits in this wake return immediately on fault.
-class BatteryDisplay : public ThinkInk_213_Grayscale4_MFGN {
+#if RELOD_EPD_JD79661
+using DisplayPanel = ThinkInk_213_Quadcolor_AJHE5;
+constexpr int kDisplayBusyLevel = LOW;
+// The quad-color panel's nominal refresh delay is 13 s. Allow margin while
+// retaining the existing stuck-panel backoff and bounded wake time.
+constexpr uint32_t kDisplayBusyTimeoutMs = 30000;
+#else
+using DisplayPanel = ThinkInk_213_Grayscale4_MFGN;
+constexpr int kDisplayBusyLevel = HIGH;
+constexpr uint32_t kDisplayBusyTimeoutMs = 12000;
+#endif
+class BatteryDisplay : public DisplayPanel {
  public:
-  BatteryDisplay() : ThinkInk_213_Grayscale4_MFGN(17, 16, 5, -1, EPD_BUSY_PIN, &SPI, 0) {}
+#if RELOD_EPD_JD79661
+  BatteryDisplay() : DisplayPanel(17, 16, 5, -1, EPD_BUSY_PIN, &SPI) {}
+#else
+  BatteryDisplay() : DisplayPanel(17, 16, 5, -1, EPD_BUSY_PIN, &SPI, 0) {}
+#endif
+  void begin() {
+#if RELOD_EPD_JD79661
+    DisplayPanel::begin(THINKINK_QUADCOLOR);
+    setRotation(1); // JD79661 native dimensions are 122 x 250.
+#else
+    DisplayPanel::begin(THINKINK_MONO);
+    setRotation(2); // MFGN native dimensions are 250 x 122.
+#endif
+  }
   bool timedOut = false;
+  bool refreshBusySeen = false;
+  uint32_t refreshMs = 0;
  protected:
+  void update() override {
+    refreshBusySeen = false;
+    refreshing = true;
+    const uint32_t started = millis();
+    DisplayPanel::update();
+    refreshMs = millis() - started;
+    refreshing = false;
+  }
+
   void busy_wait() override {
     if (timedOut) return;
     const uint32_t started = millis();
-    while (digitalRead(EPD_BUSY_PIN)) {
-      if (millis() - started >= 12000) { timedOut = true; break; }
+    while (digitalRead(EPD_BUSY_PIN) == kDisplayBusyLevel) {
+      if (refreshing) refreshBusySeen = true;
+      if (millis() - started >= kDisplayBusyTimeoutMs) { timedOut = true; break; }
       delay(10);
     }
   }
+
+ private:
+  bool refreshing = false;
 };
 
 // --- State: queued measurements and data retained through deep sleep ---
@@ -123,6 +168,9 @@ struct Retained {
   char displayState[32], displaySsid[33];
   bool displayConnected, displayWifiAttempted;
   relod::Queue<Sample, 4> pending;
+  relod::HealthSnapshot health;
+  relod::DisplayPreferences displayPreferences;
+  uint32_t displayedPreferencesRevision;
 };
 static_assert(sizeof(Retained) < 3000, "Keep the RTC queue small");
 static_assert(std::is_trivial<Retained>::value, "RTC state must not reinitialize on wake");
@@ -154,13 +202,32 @@ float currentTemperature = NAN, currentHumidity = NAN;
 uint32_t wifiConnectMs = 0;
 volatile bool timeSynced = false;
 
+using relod::Health;
+using relod::Subsystem;
+relod::HealthSnapshot wakeHealth{};
+
+void logHealth() {
+  const bool changed = retained.health.merge(wakeHealth);
+  if (!coldBoot && !changed && !RELOD_DEBUG) return;
+  Serial.print("Health:");
+  for (size_t i = 0; i < relod::kSubsystemCount; ++i) {
+    Serial.printf(" %s=%s", relod::kSubsystemNames[i], relod::healthText(retained.health.values[i]));
+  }
+  Serial.println();
+}
+
 // Scheduling uses the RTC counter across sleep; human-readable dates use wall time.
 uint64_t monotonicMs() { return esp_rtc_get_time_us() / 1000; }
 bool validTime() { return time(nullptr) >= 1704067200; }
 
 // --- Lid qualification: remember openings, then require level and still before ranging ---
 bool readAcceleration() {
-  if (!accelerometerReady || accelerometer.getSensorData() != BMA400_OK) return false;
+  if (!accelerometerReady) return false;
+  if (accelerometer.getSensorData() != BMA400_OK) {
+    wakeHealth.set(Subsystem::Lid, Health::ReadFailed);
+    return false;
+  }
+  wakeHealth.set(Subsystem::Lid, Health::Ok);
   acceleration = {accelerometer.data.accelX, accelerometer.data.accelY, accelerometer.data.accelZ};
   const float magnitude = std::sqrt(acceleration.x * acceleration.x +
       acceleration.y * acceleration.y + acceleration.z * acceleration.z);
@@ -199,6 +266,9 @@ void initAccelerometer() {
                          accelerometer.setMode(BMA400_MODE_NORMAL) == BMA400_OK;
     delay(30);
   }
+  if (!accelerometerReady) {
+    wakeHealth.set(Subsystem::Lid, accelerometerPresent ? Health::ConfigFailed : Health::InitFailed);
+  }
 }
 
 // --- Distance sensor: wake only for qualified measurements, then explicitly sleep ---
@@ -206,32 +276,56 @@ void initAccelerometer() {
 // before any network activity. ESP32 deep sleep does not turn off sensor rails.
 void sleepImager() {
   if (!imagerAttempted) return;
-  if (imagerRunning) imager.stopRanging();
-  if (!imager.setPowerMode(SF_VL53L5CX_POWER_MODE::SLEEP)) {
+  const bool stopped = !imagerRunning || imager.stopRanging();
+  const bool slept = imager.setPowerMode(SF_VL53L5CX_POWER_MODE::SLEEP);
+  wakeHealth.set(Subsystem::TofPower, !slept ? Health::SleepFailed :
+      (stopped ? Health::Ok : Health::StopFailed));
+  if (!slept) {
     Serial.println("Warning: distance sensor did not acknowledge sleep; inspect sleep current.");
   }
   imagerRunning = false;
   imagerAttempted = false;
 }
 
-bool takeDistanceSample(Sample& sample) {
+Health configureImager() {
   imagerAttempted = true;
-  bool ok = imager.begin(0x29, Wire);
-  ok = ok && imager.setPowerMode(SF_VL53L5CX_POWER_MODE::WAKEUP);
-  ok = ok && imager.setResolution(64) && imager.setRangingFrequency(15);
+  if (!imager.begin(0x29, Wire)) return Health::InitFailed;
+  if (!imager.setPowerMode(SF_VL53L5CX_POWER_MODE::WAKEUP)) return Health::WakeFailed;
+  if (!imager.setResolution(64) || !imager.setRangingFrequency(15)) return Health::ConfigFailed;
+  return Health::Ok;
+}
+
+bool takeDistanceSample(Sample& sample) {
+  Health outcome = configureImager();
   // Initialization uploads sensor firmware and takes time. Qualify the lid
   // again afterward, then continue checking while awaiting and reading a frame.
   relod::LidGate gate(kLidConfig);
-  ok = ok && waitForStableLid(gate);
-  imagerRunning = ok && imager.startRanging();
-  ok = false;
+  if (outcome == Health::Ok) {
+    if (!waitForStableLid(gate)) {
+      outcome = Health::LidUnstable;
+    } else {
+      imagerRunning = imager.startRanging();
+      outcome = imagerRunning ? Health::FrameTimeout : Health::StartFailed;
+    }
+  }
   const uint32_t started = millis();
   while (imagerRunning && millis() - started < 1000) {
     const bool readOk = readAcceleration();
-    if (!gate.observe(acceleration, millis(), readOk)) break;
-    if (imager.isDataReady() && imager.getRangingData(&ranging)) {
+    if (!gate.observe(acceleration, millis(), readOk)) {
+      outcome = Health::LidUnstable;
+      break;
+    }
+    if (imager.isDataReady()) {
+      if (!imager.getRangingData(&ranging)) {
+        outcome = Health::ReadFailed;
+        delay(50);
+        continue;
+      }
       const bool finalReadOk = readAcceleration();
-      if (!gate.observe(acceleration, millis(), finalReadOk)) break;
+      if (!gate.observe(acceleration, millis(), finalReadOk)) {
+        outcome = Health::LidUnstable;
+        break;
+      }
       sample.validZones = 0;
       for (int y = 0, output = 0; y < 64; y += 8) {
         for (int x = 7; x >= 0; --x, ++output) {
@@ -243,14 +337,17 @@ bool takeDistanceSample(Sample& sample) {
           sample.validZones += usable;
         }
       }
-      ok = sample.validZones >= kMinValidZones;
+      outcome = sample.validZones >= kMinValidZones ? Health::Ok : Health::TooFewZones;
       sample.acceleration = acceleration;
       break;
     }
     delay(50);
   }
+  wakeHealth.set(Subsystem::Tof, outcome);
   sleepImager();
-  return ok;
+  if (RELOD_DEBUG) Serial.printf("ToF attempt: %s, valid zones=%u\n",
+      relod::healthText(outcome), static_cast<unsigned>(sample.validZones));
+  return outcome == Health::Ok;
 }
 
 // --- Charger, battery, and climate readings ---
@@ -287,22 +384,36 @@ void readCharger() {
 
 void readBattery() {
   batteryReady = battery.begin();
-  if (!batteryReady) return;
+  if (!batteryReady) {
+    wakeHealth.set(Subsystem::Gauge, Health::InitFailed);
+    return;
+  }
   // Preserve the fuel gauge's ongoing estimate across ESP32 sleep cycles.
   batteryVoltage = battery.getVoltage();
   batterySoc = battery.getSOC();
+  const bool valid = std::isfinite(batteryVoltage) && batteryVoltage > 0 &&
+      std::isfinite(batterySoc) && batterySoc >= 0 && batterySoc <= 100;
+  wakeHealth.set(Subsystem::Gauge, valid ? Health::Ok : Health::InvalidRead);
   if (coldBoot) battery.setThreshold(20);
 }
 
 void readClimate() {
   // One bounded sensor attempt per ordinary wake, even with a tilted lid.
   // The setup portal uses this same reading; no background polling is added.
-  if (!climate.begin()) return;
+  if (!climate.begin()) {
+    wakeHealth.set(Subsystem::Climate, Health::InitFailed);
+    return;
+  }
   const float temperature = climate.readTemperature();
   const float humidity = climate.readHumidity();
-  if (retained.climate.update(temperature, humidity, monotonicMs())) {
+  const bool valid = retained.climate.update(temperature, humidity, monotonicMs());
+  wakeHealth.set(Subsystem::Climate, valid ? Health::Ok : Health::InvalidRead);
+  if (valid) {
     currentTemperature = temperature;
     currentHumidity = humidity;
+  } else if (RELOD_DEBUG && retained.climate.valid) {
+    Serial.printf("Climate cache age=%lu s\n",
+        static_cast<unsigned long>((monotonicMs() - retained.climate.capturedMs) / 1000));
   }
 }
 
@@ -418,8 +529,82 @@ void displayStatusIcons(bool wifiAvailable, int batteryFill, bool charging) {
   }
 }
 
+String defaultDisplayName() {
+  String suffix = deviceId.substring(deviceId.length() - 5);
+  suffix.replace(":", "");
+  suffix.toUpperCase();
+  return "RELOD-" + suffix;
+}
+
+uint16_t displayTextWidth(const String& text, const GFXfont* font) {
+  int16_t left, top;
+  uint16_t width, height;
+  display.setFont(font);
+  display.setTextSize(1);
+  display.getTextBounds(text, 0, 0, &left, &top, &width, &height);
+  return width;
+}
+
+void displayCoffeeTitle(const String& text, int16_t x, int16_t baseline, uint16_t width) {
+  const GFXfont* font = &FreeSansBold9pt7b;
+  if (displayTextWidth(text, font) > width) {
+    for (int split = text.lastIndexOf(' '); split > 0; split = text.lastIndexOf(' ', split - 1)) {
+      const String first = text.substring(0, split);
+      if (displayTextWidth(first, font) <= width) {
+        displayText(first, x, baseline, width, font);
+        displayText(text.substring(split + 1), x, baseline + 17, width, font);
+        return;
+      }
+    }
+  }
+  displayText(text, x, baseline, width, font);
+}
+
+void drawDisplayContent(relod::DisplayLayout layout, const String& coffee, const String& temp,
+                        const String& humidity, const String& state, const String& network,
+                        const String& measured, const String& opened, bool lowBattery) {
+  constexpr uint16_t yellow = RELOD_EPD_JD79661 ? EPD_YELLOW : EPD_WHITE;
+  constexpr uint16_t red = RELOD_EPD_JD79661 ? EPD_RED : EPD_BLACK;
+  display.setTextColor(EPD_BLACK);
+  switch (layout) {
+    case relod::DisplayLayout::CoffeeLabel:
+      display.fillRect(6, 29, 41, 10, yellow);
+      displayText("COFFEE", 8, 31, 36, nullptr);
+      displayCoffeeTitle(coffee, 6, 53, 238);
+      break;
+    case relod::DisplayLayout::KitchenDashboard:
+      display.fillRect(5, 29, 117, 24, yellow);
+      display.fillRect(128, 29, 117, 24, yellow);
+      displayText(temp, 10, 46, 107, &FreeSansBold9pt7b);
+      displayText(humidity, 133, 46, 107, &FreeSansBold9pt7b);
+      displayText(coffee, 6, 68, 238, &FreeSansBold9pt7b);
+      break;
+    case relod::DisplayLayout::ShelfTag:
+      display.fillRect(4, 29, 242, 42, yellow);
+      display.fillRect(4, 29, 3, 42, red);
+      displayText("COFFEE INSIDE", 11, 30, 180, nullptr);
+      displayCoffeeTitle(coffee, 11, 52, 229);
+      break;
+  }
+  if (layout != relod::DisplayLayout::KitchenDashboard) {
+    displayText(temp + "  /  " + humidity, 6, 75, 164, nullptr);
+  }
+  if (lowBattery) {
+    display.setTextColor(red);
+    displayText("LOW BATTERY", 174, 75, 72, nullptr);
+    display.setTextColor(EPD_BLACK);
+  }
+  displayText(network, 6, 85, 238, nullptr);
+  displayText("Measured: " + measured, 6, 95, 238, nullptr);
+  displayText("Opened: " + opened, 6, 105, 238, nullptr);
+  displayText(state, 6, 115, 238, nullptr);
+}
+
 void renderDisplay(const String& stateText, const String& setupSsid = "") {
-  if (monotonicMs() < retained.displayRetryMs) return;
+  if (monotonicMs() < retained.displayRetryMs) {
+    if (RELOD_DEBUG) Serial.println("E-ink refresh skipped: backoff");
+    return;
+  }
   readCharger();
   const bool portal = !setupSsid.isEmpty();
   if (!portal) {
@@ -428,8 +613,12 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
     retained.displayConnected = connectedForDisplay;
     retained.displayWifiAttempted = wifiAttemptedForDisplay;
   }
+  const auto& prefs = retained.displayPreferences;
   const auto& climateReading = retained.climate;
-  const String temp = climateReading.valid ? String(climateReading.temperature, 1) : "--";
+  const String temp = climateReading.valid ?
+      String(relod::displayTemperature(climateReading.temperature, prefs.temperatureUnit), 1) : "--";
+  const String name = prefs.name[0] ? String(prefs.name) : defaultDisplayName();
+  const String coffee = prefs.coffee[0] ? String(prefs.coffee) : "Coffee not set";
   const String humidity = climateReading.valid ? String(climateReading.humidity, 0) : "--";
   const float soc = std::isfinite(batterySoc) ? batterySoc :
       (retained.haveLastGood ? retained.lastGood.soc : NAN);
@@ -439,52 +628,58 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   const bool wifiAvailable = portal || connectedForDisplay;
   const String opened = lastOpenedText();
   const String network = portal ? "Wi-Fi setup: " + setupSsid :
-      (connectedForDisplay ? "Wi-Fi " + ssidForDisplay :
+      (connectedForDisplay ? (prefs.showWifiName ? "Wi-Fi " + ssidForDisplay : "Wi-Fi connected") :
        (wifiAttemptedForDisplay ? "Wi-Fi offline" : "Wi-Fi sleeping"));
   const String measured = lastMeasuredText();
-  const uint32_t hash = hashText(stateText + network + temp + humidity + String(batteryFill) + opened + measured +
-                                 (wifiAvailable ? "wifi-on" : "wifi-off") +
-                                 (charging ? "charging" : "not-charging"));
+  const bool lowBattery = std::isfinite(soc) && soc <= 20 && !charging &&
+      charger.state != relod::ChargerState::Full;
+  const uint32_t hash = hashText(String(prefs.revision) + "|" + name + "|" + coffee + "|" +
+      stateText + "|" + network + "|" + temp + prefs.temperatureUnit + "|" + humidity +
+      "|" + String(batteryFill) + "|" + opened + "|" + measured +
+      (wifiAvailable ? "wifi-on" : "wifi-off") + (charging ? "charging" : "not-charging") +
+      (lowBattery ? "low" : "normal"));
   if (!coldBoot && retained.displayHash == hash) {
+    if (RELOD_DEBUG) Serial.println("E-ink refresh skipped: unchanged");
     retained.displayedCharger = charger.state;
     return;
   }
   if (!displayReady) {
     SPI.begin(19, -1, 4, 5);
-    display.begin(THINKINK_MONO);
-    display.setRotation(2);
+    display.begin();
     displayReady = true;
   }
   display.clearBuffer();
   display.setTextWrap(false);
-  display.setTextColor(EPD_BLACK);
-  String suffix = deviceId.substring(deviceId.length() - 5);
-  suffix.replace(":", "");
-  suffix.toUpperCase();
   display.fillRect(0, 0, display.width(), 26, EPD_BLACK);
   display.setTextColor(EPD_WHITE);
-  displayText("RELOD-" + suffix, 6, 18, 124, &FreeSansBold9pt7b);
+  displayText(name, 6, 18, 171, &FreeSansBold9pt7b);
   displayStatusIcons(wifiAvailable, batteryFill, charging);
-  display.setTextColor(EPD_BLACK);
-  displayText("Temp " + temp + " C", 4, 43, 146, &FreeSansBold9pt7b);
-  displayText("RH " + humidity + "%", 158, 43, 88, &FreeSansBold9pt7b);
   if (portal) {
-    displayText(network, 4, 68, 242);
+    display.setTextColor(EPD_BLACK);
+    displayText("Wi-Fi setup", 6, 52, 238, &FreeSansBold9pt7b);
+    displayText("Connect to " + setupSsid, 6, 75, 238, nullptr);
+    displayText("Open 192.168.4.1", 6, 90, 238, nullptr);
   } else {
-    displayText(stateText, 4, 59, 242);
-    displayText(network, 4, 77, 242);
+    const String temperature = "Temp " + temp + " " + prefs.temperatureUnit;
+    drawDisplayContent(prefs.layout, coffee, temperature, "RH " + humidity + "%",
+                       stateText, network, measured, opened, lowBattery);
   }
-  displayText("Last measured: " + measured, 4, 84, 242, nullptr);
-  displayText("Lid opened: " + opened, 4, 93, 242, nullptr);
-  displayText("Tantalizing Turkish", 4, 116, 242);
   // The installed EPD API defaults to display(false), which leaves it awake.
   display.display(true);
+  const auto outcome = display.timedOut ? Health::BusyTimeout :
+      (display.refreshBusySeen ? Health::BusyCleared : Health::NoBusySeen);
+  wakeHealth.set(Subsystem::Epd, outcome);
+  if (RELOD_DEBUG) Serial.printf("E-ink refresh: %s, update=%lu ms\n",
+      relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
   if (display.timedOut) {
     retained.displayRetryMs = monotonicMs() + kDayMs;
     Serial.println("E-ink BUSY timeout; display disabled for 24 h or until reset.");
   } else {
     retained.displayHash = hash;
     retained.displayedCharger = charger.state;
+    if (!portal && outcome == Health::BusyCleared) {
+      retained.displayedPreferencesRevision = prefs.revision;
+    }
   }
 }
 
@@ -512,6 +707,7 @@ bool connectWiFi() {
   const bool connected = wm.autoConnect(apName.c_str(), "password");
   wifiConnectMs = millis() - started;
   connectedForDisplay = connected && WiFi.status() == WL_CONNECTED;
+  wakeHealth.set(Subsystem::Wifi, connectedForDisplay ? Health::Ok : Health::ConnectFailed);
   if (connectedForDisplay) {
     ssidForDisplay = WiFi.SSID();
     rssiForDisplay = WiFi.RSSI();
@@ -536,6 +732,7 @@ void syncClockIfDue() {
   const uint32_t started = millis();
   while (!timeSynced && millis() - started < 1200) delay(20);
   esp_sntp_stop();
+  wakeHealth.set(Subsystem::Clock, timeSynced ? Health::Ok : Health::SyncFailed);
   if (timeSynced) retained.timeSyncDueMs = monotonicMs() + kDayMs;
 }
 
@@ -639,25 +836,103 @@ void sendPending(uint32_t networkStarted) {
 }
 
 // --- OTA: bounded downloads, board/version checks, and SHA-256 verification ---
-bool readSmallBody(HTTPClient& http, String& body) {
+bool readSmallBody(HTTPClient& http, String& body, size_t maxBytes = 4096,
+                   uint32_t timeoutMs = 4000) {
   const int length = http.getSize();
-  // HTTP/1.0 metadata request supplies a length or close-delimited body.
-  if (length > 4096) return false;
+  // HTTP/1.0 supplies a length or close-delimited body.
+  if (length >= 0 && static_cast<size_t>(length) > maxBytes) return false;
   auto* stream = http.getStreamPtr();
   const uint32_t started = millis();
-  while (millis() - started < 4000) {
+  while (millis() - started < timeoutMs) {
     while (stream->available()) {
-      if (body.length() >= 4096) return false;
+      if (body.length() >= maxBytes) return false;
       const int c = stream->read();
       if (c < 0) break;
       body += static_cast<char>(c);
       if (length >= 0 && body.length() == static_cast<size_t>(length)) return true;
-      if (millis() - started >= 4000) return false;
+      if (millis() - started >= timeoutMs) return false;
     }
     if (!stream->connected()) return length < 0 || body.length() == static_cast<size_t>(length);
     delay(1);
   }
   return false;
+}
+
+bool decodeDisplayPreferences(const String& body, relod::DisplayPreferences& out) {
+  if (body.length() > kDisplaySettingsMaxBytes) return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, body, DeserializationOption::NestingLimit(3)) ||
+      !doc["schema_version"].is<int>() || doc["schema_version"].as<int>() != 1 ||
+      !doc["revision"].is<uint32_t>() || !doc["revision"].as<uint32_t>() ||
+      !doc["show_wifi_name"].is<bool>()) return false;
+
+  const auto name = doc["display_name"].as<JsonString>();
+  const auto coffee = doc["coffee_label"].as<JsonString>();
+  const auto layout = doc["layout"].as<JsonString>();
+  const auto unit = doc["temperature_unit"].as<JsonString>();
+  auto candidate = relod::defaultDisplayPreferences();
+  if (layout.isNull() || std::strlen(layout.c_str()) != layout.size() ||
+      !relod::readDisplayLayout(layout.c_str(), candidate.layout) ||
+      unit.size() != 1 || (unit.c_str()[0] != 'C' && unit.c_str()[0] != 'F') ||
+      !relod::copyDisplayText(name.c_str(), name.size(), candidate.name) ||
+      !relod::copyDisplayText(coffee.c_str(), coffee.size(), candidate.coffee)) return false;
+
+  candidate.revision = doc["revision"].as<uint32_t>();
+  candidate.showWifiName = doc["show_wifi_name"].as<bool>();
+  candidate.temperatureUnit = unit.c_str()[0];
+  out = candidate;
+  return true;
+}
+
+void loadDisplayPreferences() {
+  retained.displayPreferences = relod::defaultDisplayPreferences();
+  Preferences saved;
+  if (!saved.begin(kDisplayPreferencesNamespace, true)) return;
+  const String body = saved.getString("snapshot");
+  saved.end();
+  decodeDisplayPreferences(body, retained.displayPreferences);
+}
+
+void syncDisplayPreferences(uint32_t networkStarted) {
+  if (!validTime() || millis() - networkStarted + kDisplaySettingsBudgetMs >= kNetworkBudgetMs) return;
+  Preferences saved;
+  if (!saved.begin(kDisplayPreferencesNamespace, true)) return;
+  const String token = saved.getString("token");
+  saved.end();
+  if (!relod::validDisplayCredential(token.c_str(), token.length())) return;
+
+  WiFiClientSecure client;
+  HTTPClient http;
+  if (!configureOtaHttp(http, client)) return; // Same verified trust roots as the OTA host.
+  client.setHandshakeTimeout(3);
+  http.setConnectTimeout(2000);
+  http.setTimeout(1500);
+  http.useHTTP10(true);
+  if (!http.begin(client, kDisplaySettingsUrl)) return;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " + token);
+
+  JsonDocument report;
+  report["device_id"] = deviceId;
+  report["stored_revision"] = retained.displayPreferences.revision;
+  report["displayed_revision"] = retained.displayedPreferencesRevision;
+  String request;
+  serializeJson(report, request);
+  const int status = http.POST(request);
+  String body;
+  const bool received = status == HTTP_CODE_OK &&
+      readSmallBody(http, body, kDisplaySettingsMaxBytes, 2000);
+  http.end();
+  if (!received) return;
+
+  relod::DisplayPreferences next{};
+  if (!decodeDisplayPreferences(body, next) || next.revision <= retained.displayPreferences.revision) return;
+  if (!saved.begin(kDisplayPreferencesNamespace, false)) return;
+  const bool persisted = saved.putString("snapshot", body) == body.length();
+  saved.end();
+  if (!persisted) return;
+  retained.displayPreferences = next;
+  Serial.printf("Display settings saved: revision %lu\n", static_cast<unsigned long>(next.revision));
 }
 
 bool installVerifiedFirmware(const String& url, const String& expectedHash, uint32_t expectedSize) {
@@ -705,10 +980,10 @@ bool installVerifiedFirmware(const String& url, const String& expectedHash, uint
 }
 
 // Caller reserves the daily opportunity before attempting Wi-Fi, including failures.
-bool checkFirmware() {
+Health checkFirmware() {
   WiFiClientSecure client;
   HTTPClient http;
-  if (!configureOtaHttp(http, client)) return false;
+  if (!configureOtaHttp(http, client)) return Health::ClockInvalid;
   http.useHTTP10(true);
   String mac = deviceId;
   mac.replace(":", "");
@@ -716,27 +991,31 @@ bool checkFirmware() {
   const String request = String(kMetadataUrl) + "?ota_protocol=2&device_id=" + mac +
       "&board=sparkfun_esp32c6_thing_plus&hardware_profile=" + RELOD_HARDWARE_PROFILE +
       "&version=" + kVersion;
-  if (!http.begin(client, request) || http.GET() != HTTP_CODE_OK) { http.end(); return false; }
+  if (!http.begin(client, request) || http.GET() != HTTP_CODE_OK) {
+    http.end();
+    return Health::MetadataFailed;
+  }
   String body;
   const bool read = readSmallBody(http, body);
   http.end();
   JsonDocument doc;
-  if (!read || deserializeJson(doc, body)) return false;
+  if (!read || deserializeJson(doc, body)) return Health::MetadataFailed;
   const String board = doc["board"] | "";
   const String profile = doc["hardware_profile"] | "";
   if (board != "sparkfun_esp32c6_thing_plus" || profile != RELOD_HARDWARE_PROFILE ||
-      !doc["rollout_enabled"].is<bool>() || !doc["rollout_enabled"].as<bool>() ||
-      !doc["size"].is<uint32_t>()) return false;
+      !doc["rollout_enabled"].is<bool>()) return Health::MetadataInvalid;
+  if (!doc["rollout_enabled"].as<bool>()) return Health::NoUpdate;
+  if (!doc["size"].is<uint32_t>()) return Health::MetadataInvalid;
   const uint32_t size = doc["size"].as<uint32_t>();
-  if (!size || size > ESP.getFreeSketchSpace()) return false;
+  if (!size || size > ESP.getFreeSketchSpace()) return Health::MetadataInvalid;
   const String version = doc["version"] | "";
   const String url = doc["url"] | "";
   String hash = doc["sha256"] | "";
   if (hash.isEmpty()) hash = String(doc["hash"] | "");
-  if (!relod::newerVersion(version.c_str(), kVersion) || !url.startsWith("https://") ||
-      !relod::sha256Hex(hash.c_str())) return false;
+  if (!url.startsWith("https://") || !relod::sha256Hex(hash.c_str())) return Health::MetadataInvalid;
+  if (!relod::newerVersion(version.c_str(), kVersion)) return Health::NoUpdate;
   Serial.println("Downloading newer firmware with SHA-256 verification.");
-  return installVerifiedFirmware(url, hash, size);
+  return installVerifiedFirmware(url, hash, size) ? Health::Installed : Health::InstallFailed;
 }
 
 // --- Sleep preparation: put peripherals to sleep and arm motion/charger wake sources ---
@@ -785,7 +1064,10 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   if (allowMotion && motionReady) {
     motionArmed = esp_sleep_enable_ext1_wakeup_io(1ULL << kMotionPin, ESP_EXT1_WAKEUP_ANY_HIGH) == ESP_OK;
   }
+  if (allowMotion) wakeHealth.set(Subsystem::Motion, motionArmed ? Health::Ok : Health::WakeFailed);
   readCharger(); // Catch a plug/unplug that happened during the e-ink refresh.
+  wakeHealth.set(Subsystem::Charger,
+      charger.state == relod::ChargerState::Unknown ? Health::Unclassified : Health::Ok);
   const uint64_t now = monotonicMs();
   if (now - retained.chargerWakeWindowMs >= 10000) {
     retained.chargerWakeWindowMs = now;
@@ -813,6 +1095,7 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   retained.resumeMotion = allowMotion;
   retained.chargerRetryWake = timerMs < remaining;
   esp_sleep_enable_timer_wakeup(timerMs * 1000ULL);
+  logHealth();
   retained.lastAwakeMs = millis();
   Serial.printf("Charger: %s, yellow=%lu mV, green=%lu mV, wake=%s\n",
       chargerStateText(charger.state), static_cast<unsigned long>(charger.yellowMv),
@@ -833,6 +1116,7 @@ void setup() {
   const uint64_t now = monotonicMs();
   if (coldBoot || retained.magic != kRtcMagic) {
     retained = Retained{};
+    loadDisplayPreferences();
     retained.magic = kRtcMagic;
     retained.session = esp_random();
     retained.reportDueMs = now;
@@ -932,7 +1216,7 @@ void setup() {
     // solely to issue a reliable sleep command; never start a range here.
     if (coldBoot && !horizontal) {
       imagerAttempted = true;
-      imager.begin(0x29, Wire);
+      if (!imager.begin(0x29, Wire)) wakeHealth.set(Subsystem::Tof, Health::InitFailed);
       sleepImager();
     }
     ++retained.skipped;
@@ -952,8 +1236,14 @@ void setup() {
       const uint32_t networkStarted = millis();
       syncClockIfDue();
       sendPending(networkStarted);
+      // Join an existing Wi-Fi session on scheduled reports and cold boots only.
+      if (coldBoot || scheduledReportDue) syncDisplayPreferences(networkStarted);
       // OTA is separate from the reporting budget and capped at 120 s streaming.
-      if (otaDue) updated = checkFirmware();
+      if (otaDue) {
+        const auto outcome = checkFirmware();
+        wakeHealth.set(Subsystem::Ota, outcome);
+        updated = outcome == Health::Installed;
+      }
     }
   }
   // 5. Save the opening time, refresh the screen, and schedule the next wake.
@@ -962,6 +1252,8 @@ void setup() {
   renderDisplay(stateText);
   if (updated) {
     // Sensors and display have already been put to sleep before rebooting.
+    logHealth();
+    Serial.flush();
     ESP.restart();
     return;
   }
