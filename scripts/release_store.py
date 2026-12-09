@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 from uuid import UUID
 
-from release_manifest import BOARD, HARDWARE_PROFILE, release_key, validate_prefix, version_tuple
+from release_manifest import BOARD, HARDWARE_PROFILE, PROFILE_ENVIRONMENTS, release_key, validate_prefix, version_tuple
 
 ABSENT = "absent"
 CHANNELS = ("test", "stable", "legacy")
@@ -50,14 +50,16 @@ def verify_binary(manifest, data):
         raise ValueError("binary bytes do not match manifest size and SHA-256")
 
 
-def channel_key(channel, prefix="firmware"):
+def channel_key(channel, prefix="firmware", profile=HARDWARE_PROFILE):
+    if profile not in PROFILE_ENVIRONMENTS or (channel == "legacy" and profile != HARDWARE_PROFILE):
+        raise ValueError("unsupported channel profile")
     validate_prefix(prefix)
     if channel not in CHANNELS:
         raise ValueError("unsupported channel")
-    return f"{prefix}/channels/{BOARD}/{HARDWARE_PROFILE}/{channel}.json"
+    return f"{prefix}/channels/{BOARD}/{profile}/{channel}.json"
 
 
-def validate_pointer(pointer, prefix="firmware"):
+def validate_pointer(pointer, prefix="firmware", profile=HARDWARE_PROFILE):
     fields = {"schema_version", "manifest_key", "enabled", "version", "sha256",
               "promotion_id", "evidence", "promoted_at"}
     if not isinstance(pointer, dict) or set(pointer) != fields:
@@ -68,7 +70,7 @@ def validate_pointer(pointer, prefix="firmware"):
         raise ValueError("enabled must be boolean")
     version_tuple(pointer["version"])
     import re
-    base = f"{validate_prefix(prefix)}/releases/{BOARD}/{HARDWARE_PROFILE}/{pointer['version']}/"
+    base = f"{validate_prefix(prefix)}/releases/{BOARD}/{profile}/{pointer['version']}/"
     if not isinstance(pointer["manifest_key"], str) or not re.fullmatch(re.escape(base) + r"[0-9a-f]{40}/manifest\.json", pointer["manifest_key"]):
         raise ValueError("invalid pointer manifest key")
     if not isinstance(pointer["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", pointer["sha256"]):
@@ -84,20 +86,20 @@ def validate_pointer(pointer, prefix="firmware"):
     return pointer
 
 
-def load_pointer(s3, bucket, key, prefix):
+def load_pointer(s3, bucket, key, prefix, profile=HARDWARE_PROFILE):
     try:
         pointer, etag = read_json(s3, bucket, key)
     except Exception as error:
         if error_code(error) == "NoSuchKey":
             return None, ABSENT
         raise
-    return validate_pointer(pointer, prefix), etag
+    return validate_pointer(pointer, prefix, profile), etag
 
 
-def load_release(s3, bucket, manifest_key, prefix):
+def load_release(s3, bucket, manifest_key, prefix, profile=HARDWARE_PROFILE):
     # Reject arbitrary S3 reads before fetching the manifest.
     import re
-    base = f"{validate_prefix(prefix)}/releases/{BOARD}/{HARDWARE_PROFILE}/"
+    base = f"{validate_prefix(prefix)}/releases/{BOARD}/{profile}/"
     if not isinstance(manifest_key, str) or not re.fullmatch(re.escape(base) + r"[0-9]+\.[0-9]+\.[0-9]+/[0-9a-f]{40}/manifest\.json", manifest_key):
         raise ValueError("invalid release manifest key")
     manifest, _ = read_json(s3, bucket, manifest_key)

@@ -81,6 +81,20 @@ class ReleaseTests(unittest.TestCase):
         upload = next(args for key, args in self.s3.puts if key.endswith("firmware.bin"))
         self.assertEqual(upload["Metadata"]["sha256"], self.manifest["binary"]["sha256"])
 
+    def test_color_and_mono_same_version_have_independent_channels(self):
+        self.publish()
+        self.promote()
+        profile = "relod-6514-jd79661-v1"
+        color, data = candidate(data=b"color application")
+        color.update(hardware_profile=profile, environment="sparkfun_c6_jd79661")
+        color["binary"]["key"] = binary_key(color["version"], color["source_commit"], profile=profile)
+        key = self.publish(color, data)
+        with self.assertRaises(ValueError):
+            self.promote(key=key, channel="stable")
+        for channel in ("test", "stable"):
+            result = promote_firmware(self.s3, "bucket", key, channel, ABSENT, "color bench", profile=profile)
+            self.assertEqual(result["manifest_key"], key)
+
     def test_conflicting_version_digest_or_commit_rejected(self):
         self.publish()
         for manifest, data in [candidate(data=b"different"), candidate(commit="b" * 40)]:
