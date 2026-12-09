@@ -86,7 +86,9 @@
                   ],
                   "Resource": [
                     "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-v1/*",
-                    "arn:aws:s3:::relod-firmware-updates/firmware/versions/sparkfun_esp32c6_thing_plus/relod-6514-v1/*"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/versions/sparkfun_esp32c6_thing_plus/relod-6514-v1/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/versions/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/*"
                   ]
                 },
                 {
@@ -105,7 +107,9 @@
                   ],
                   "Resource": [
                     "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-v1/*",
-                    "arn:aws:s3:::relod-firmware-updates/firmware/versions/sparkfun_esp32c6_thing_plus/relod-6514-v1/*"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/versions/sparkfun_esp32c6_thing_plus/relod-6514-v1/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/versions/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/*"
                   ],
                   "Condition": {
                     "StringEquals": {
@@ -157,9 +161,11 @@
                   ],
                   "Resource": [
                     "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-v1/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/*",
                     "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/test.json",
-                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/test.json",
-                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/test/*"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/test.json",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/test/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/test/*"
                   ]
                 },
                 {
@@ -177,7 +183,8 @@
                     "s3:PutObject"
                   ],
                   "Resource": [
-                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/test/*"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/test/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/test/*"
                   ],
                   "Condition": {
                     "StringEquals": {
@@ -192,7 +199,8 @@
                     "s3:PutObject"
                   ],
                   "Resource": [
-                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/test.json"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/test.json",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/test.json"
                   ],
                   "Condition": {
                     "StringEquals": {
@@ -207,7 +215,8 @@
                     "s3:PutObject"
                   ],
                   "Resource": [
-                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/test.json"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/test.json",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/test.json"
                   ],
                   "Condition": {
                     "Null": {
@@ -261,9 +270,13 @@
                   ],
                   "Resource": [
                     "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-v1/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/releases/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/*",
                     "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable.json",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/stable.json",
                     "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/test.json",
-                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable/*"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/test.json",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/stable/*"
                   ]
                 },
                 {
@@ -281,7 +294,8 @@
                     "s3:PutObject"
                   ],
                   "Resource": [
-                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable/*"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable/*",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/audits/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/stable/*"
                   ],
                   "Condition": {
                     "StringEquals": {
@@ -296,7 +310,8 @@
                     "s3:PutObject"
                   ],
                   "Resource": [
-                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable.json"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable.json",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/stable.json"
                   ],
                   "Condition": {
                     "StringEquals": {
@@ -311,7 +326,8 @@
                     "s3:PutObject"
                   ],
                   "Resource": [
-                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable.json"
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-v1/stable.json",
+                    "arn:aws:s3:::relod-firmware-updates/firmware/channels/sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1/stable.json"
                   ],
                   "Condition": {
                     "Null": {

@@ -3,6 +3,13 @@ name: Publish firmware candidate
 on:
   workflow_dispatch:
     inputs:
+      profile:
+        description: Target panel hardware profile
+        type: choice
+        default: relod-6514-v1
+        options:
+          - relod-6514-v1
+          - relod-6514-jd79661-v1
       release_ref:
         description: 'main or a vMAJOR.MINOR.PATCH tag already merged into main'
         required: true
@@ -29,6 +36,7 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       RELEASE_REF: ${{ inputs.release_ref }}
+      PROFILE: ${{ inputs.profile }}
       RELEASE_NOTES: ${{ inputs.release_notes }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -68,11 +76,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          platformio run -d relod_sparkfun_v8_0 -e sparkfun_c6
+          profile_args=()
+          case "$PROFILE" in
+            relod-6514-v1) target=sparkfun_c6 ;;
+            relod-6514-jd79661-v1) target=sparkfun_c6_jd79661; profile_args=(--profile "$PROFILE") ;;
+            *) exit 1 ;;
+          esac
+          platformio run -d relod_sparkfun_v8_0 -e "$target"
           printf '%s' "$RELEASE_NOTES" > build/release-notes.txt
           tag_args=()
           if [[ "$RELEASE_REF" != main ]]; then tag_args=(--tag "$RELEASE_REF"); fi
-          python -B scripts/package_firmware.py --binary relod_sparkfun_v8_0/.pio/build/sparkfun_c6/firmware.bin --output build/release --release-notes-file build/release-notes.txt "${tag_args[@]}"
+          python -B scripts/package_firmware.py "${profile_args[@]}" --binary "relod_sparkfun_v8_0/.pio/build/$target/firmware.bin" --output build/release --release-notes-file build/release-notes.txt "${tag_args[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: candidate-${{ env.RELEASE_COMMIT }}

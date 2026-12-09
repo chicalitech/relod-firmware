@@ -3,14 +3,14 @@ import argparse
 import json
 from pathlib import Path
 
-from release_manifest import BOARD, HARDWARE_PROFILE, release_key, validate_manifest
+from release_manifest import BOARD, release_key, validate_manifest
 from release_store import immutable_put, json_bytes, read_bytes, verify_binary
 
 
 def publish_firmware(s3, bucket, manifest, binary, prefix="firmware"):
     validate_manifest(manifest, prefix)
     verify_binary(manifest, binary)
-    claim_key = f"{prefix}/versions/{BOARD}/{HARDWARE_PROFILE}/{manifest['version']}.json"
+    claim_key = f"{prefix}/versions/{BOARD}/{manifest['hardware_profile']}/{manifest['version']}.json"
     claim = {"version": manifest["version"], "source_commit": manifest["source_commit"],
              "binary": manifest["binary"]}
     immutable_put(s3, bucket, claim_key, json_bytes(claim), "application/json")

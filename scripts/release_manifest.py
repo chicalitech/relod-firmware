@@ -4,6 +4,7 @@ import re
 BOARD = "sparkfun_esp32c6_thing_plus"
 HARDWARE_PROFILE = "relod-6514-v1"
 ENVIRONMENT = "sparkfun_c6"
+PROFILE_ENVIRONMENTS = {HARDWARE_PROFILE: ENVIRONMENT, "relod-6514-jd79661-v1": "sparkfun_c6_jd79661"}
 MAX_BINARY_SIZE = 0x640000
 
 
@@ -22,12 +23,14 @@ def validate_prefix(prefix):
     return prefix
 
 
-def binary_key(version, source_commit, prefix="firmware"):
+def binary_key(version, source_commit, prefix="firmware", profile=HARDWARE_PROFILE):
+    if profile not in PROFILE_ENVIRONMENTS:
+        raise ValueError("unsupported hardware profile")
     validate_prefix(prefix)
     version_tuple(version)
     if not isinstance(source_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise ValueError("source_commit must be a full lowercase Git SHA")
-    return f"{prefix}/releases/{BOARD}/{HARDWARE_PROFILE}/{version}/{source_commit}/firmware.bin"
+    return f"{prefix}/releases/{BOARD}/{profile}/{version}/{source_commit}/firmware.bin"
 
 
 def validate_manifest(data, prefix="firmware"):
@@ -37,8 +40,8 @@ def validate_manifest(data, prefix="firmware"):
         raise ValueError("manifest fields do not match schema 1")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("unsupported manifest schema")
-    expected_key = binary_key(data["version"], data["source_commit"], prefix)
-    if (data["board"], data["hardware_profile"], data["environment"]) != (BOARD, HARDWARE_PROFILE, ENVIRONMENT):
+    expected_key = binary_key(data["version"], data["source_commit"], prefix, data["hardware_profile"])
+    if (data["board"], data["hardware_profile"], data["environment"]) != (BOARD, data["hardware_profile"], PROFILE_ENVIRONMENTS[data["hardware_profile"]]):
         raise ValueError("manifest is not a production SparkFun release")
     binary = data["binary"]
     if not isinstance(binary, dict) or set(binary) != {"key", "size", "sha256"}:

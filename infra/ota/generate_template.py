@@ -8,6 +8,11 @@ PROFILE = "sparkfun_esp32c6_thing_plus/relod-6514-v1"
 
 
 def statement(actions, resources, condition=None):
+    resources = list(dict.fromkeys(
+        path for resource in resources
+        for path in ((resource, resource.replace(PROFILE, "sparkfun_esp32c6_thing_plus/relod-6514-jd79661-v1"))
+                     if PROFILE in resource else (resource,))
+    ))
     result = {"Effect": "Allow", "Action": actions, "Resource": resources}
     if condition:
         result["Condition"] = condition

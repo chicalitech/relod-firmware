@@ -186,3 +186,7 @@ battery and reboot behavior against the hardware record. Unexpected reboot loops
 wrong-profile offers or a confirmed sensor/power regression require pausing and
 investigation. Missing telemetry alone needs diagnosis because devices can sleep
 or lack Wi-Fi. Never log presigned URLs or AWS secrets.
+
+### Four-color SparkFun devices
+
+Select `relod-6514-jd79661-v1` in both the candidate and promotion workflows for the JD79661 panel. Register the device with that same profile. Version reservations, manifests, audits and test/stable pointers are independent per profile. The default selection remains `relod-6514-v1` for monochrome hardware. Apply the updated IAM template before publishing the first color candidate.

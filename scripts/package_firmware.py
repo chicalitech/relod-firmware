@@ -7,7 +7,7 @@ import re
 import struct
 import subprocess
 
-from release_manifest import (BOARD, ENVIRONMENT, HARDWARE_PROFILE, MAX_BINARY_SIZE,
+from release_manifest import (BOARD, PROFILE_ENVIRONMENTS, HARDWARE_PROFILE, MAX_BINARY_SIZE,
                               binary_key, validate_manifest, version_tuple)
 
 MARKER = b"RELOD_RELEASE_IDENTITY_V1|"
@@ -73,7 +73,7 @@ def application_identity(data):
     return identities[0]
 
 
-def package_firmware(binary, output, repo, tag=None, prefix="firmware", release_notes=""):
+def package_firmware(binary, output, repo, tag=None, prefix="firmware", release_notes="", profile=HARDWARE_PROFILE):
     version, commit, state = source_identity(repo)
     if state != "clean":
         raise ValueError("release packaging requires a clean committed source tree")
@@ -86,13 +86,13 @@ def package_firmware(binary, output, repo, tag=None, prefix="firmware", release_
     if binary.stat().st_size > MAX_BINARY_SIZE:
         raise ValueError("binary exceeds OTA slot")
     data = binary.read_bytes()
-    expected = [version, commit, BOARD, HARDWARE_PROFILE, ENVIRONMENT, "release", "clean"]
+    expected = [version, commit, BOARD, profile, PROFILE_ENVIRONMENTS[profile], "release", "clean"]
     if application_identity(data) != expected:
         raise ValueError("embedded identity differs from clean production source identity")
     manifest = validate_manifest({
         "schema_version": 1, "version": version, "source_commit": commit,
-        "board": BOARD, "hardware_profile": HARDWARE_PROFILE, "environment": ENVIRONMENT,
-        "binary": {"key": binary_key(version, commit, prefix), "size": len(data),
+        "board": BOARD, "hardware_profile": profile, "environment": PROFILE_ENVIRONMENTS[profile],
+        "binary": {"key": binary_key(version, commit, prefix, profile), "size": len(data),
                    "sha256": hashlib.sha256(data).hexdigest()},
         "release_notes": release_notes,
     }, prefix)
@@ -108,13 +108,14 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--prefix", default="firmware")
+    parser.add_argument("--profile", choices=PROFILE_ENVIRONMENTS, default=HARDWARE_PROFILE)
     parser.add_argument("--tag", help="numeric release tag, optionally prefixed with v")
     parser.add_argument("--release-notes-file", type=Path)
     args = parser.parse_args()
     try:
         notes = args.release_notes_file.read_text(encoding="utf-8") if args.release_notes_file else ""
         manifest = package_firmware(args.binary, args.output, Path(__file__).resolve().parents[1],
-                                    tag=args.tag, prefix=args.prefix, release_notes=notes)
+                                    tag=args.tag, prefix=args.prefix, release_notes=notes, profile=args.profile)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Packaging failed: {error}\n")
     print(json.dumps(manifest, sort_keys=True))

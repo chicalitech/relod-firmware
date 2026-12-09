@@ -3,6 +3,13 @@ name: Promote or pause firmware
 on:
   workflow_dispatch:
     inputs:
+      profile:
+        description: Target panel hardware profile
+        type: choice
+        default: relod-6514-v1
+        options:
+          - relod-6514-v1
+          - relod-6514-jd79661-v1
       channel:
         description: Target channel (legacy requires a separate migration review)
         type: choice
@@ -42,6 +49,7 @@ jobs:
       id-token: write
     env:
       PYTHONDONTWRITEBYTECODE: '1'
+      PROFILE: ${{ inputs.profile }}
       CHANNEL: ${{ inputs.channel }}
       MANIFEST_KEY: ${{ inputs.manifest_key }}
       EXPECTED_ETAG: ${{ inputs.expected_etag }}
@@ -68,4 +76,4 @@ jobs:
           set -euo pipefail
           pause_args=()
           if [[ "$PAUSE" == true ]]; then pause_args=(--pause); fi
-          python -B scripts/promote_firmware.py --bucket relod-firmware-updates --channel "$CHANNEL" --manifest-key "$MANIFEST_KEY" --expected-etag "$EXPECTED_ETAG" --evidence "$EVIDENCE" "${pause_args[@]}"
+          python -B scripts/promote_firmware.py --bucket relod-firmware-updates --profile "$PROFILE" --channel "$CHANNEL" --manifest-key "$MANIFEST_KEY" --expected-etag "$EXPECTED_ETAG" --evidence "$EVIDENCE" "${pause_args[@]}"
