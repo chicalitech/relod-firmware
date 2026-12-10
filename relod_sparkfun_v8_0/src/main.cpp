@@ -42,9 +42,9 @@ extern const char otaRoots[] asm("_binary_certs_ota_roots_pem_start");
 
 // --- Configuration: firmware identity, timing limits, and GPIO wiring ---
 constexpr char kVersion[] = RELOD_FIRMWARE_VERSION;
-constexpr char kMeasurementUrl[] = "https://relod.fly.dev/measurement";
-constexpr char kMetadataUrl[] = "https://relod.fly.dev/latest_firmware";
-constexpr char kDisplaySettingsUrl[] = "https://relod.fly.dev/device/display-settings/check-in";
+constexpr char kMeasurementUrl[] = "https://devices.relod.app/measurement";
+constexpr char kMetadataUrl[] = "https://devices.relod.app/latest_firmware";
+constexpr char kDisplaySettingsUrl[] = "https://devices.relod.app/device/display-settings/check-in";
 constexpr char kDisplayPreferencesNamespace[] = "display-prefs";
 constexpr uint32_t kDisplaySettingsBudgetMs = 9000;
 constexpr size_t kDisplaySettingsMaxBytes = 768;
@@ -737,18 +737,7 @@ void syncClockIfDue() {
 }
 
 // --- Reporting: preserve sample identity and keep failed uploads queued for later ---
-void configureHttp(HTTPClient& http, WiFiClientSecure& client) {
-  // Preserves v7's transport policy. Validating server certificates is a
-  // separate deployment prerequisite; SHA-256 is not server authentication.
-  client.setInsecure();
-  client.setHandshakeTimeout(5); // seconds, unlike HTTPClient's millisecond API
-  client.setTimeout(3000);
-  http.setConnectTimeout(4000);
-  http.setTimeout(3000);
-  http.setReuse(false);
-}
-
-bool configureOtaHttp(HTTPClient& http, WiFiClientSecure& client) {
+bool configureVerifiedHttp(HTTPClient& http, WiFiClientSecure& client) {
   if (!validTime()) return false; // Certificate validity needs a plausible clock.
   client.setCACert(otaRoots);
   client.setHandshakeTimeout(5);
@@ -813,7 +802,7 @@ void sendPending(uint32_t networkStarted) {
     const String body = sampleBody(retained.pending.items[0], id);
     WiFiClientSecure client;
     HTTPClient http;
-    configureHttp(http, client);
+    if (!configureVerifiedHttp(http, client)) break;
     if (!http.begin(client, kMeasurementUrl)) break;
     http.addHeader("Content-Type", "application/json");
     http.addHeader("Idempotency-Key", id); // Server support required for dedup.
@@ -903,7 +892,7 @@ void syncDisplayPreferences(uint32_t networkStarted) {
 
   WiFiClientSecure client;
   HTTPClient http;
-  if (!configureOtaHttp(http, client)) return; // Same verified trust roots as the OTA host.
+  if (!configureVerifiedHttp(http, client)) return; // Same verified trust roots as the OTA host.
   client.setHandshakeTimeout(3);
   http.setConnectTimeout(2000);
   http.setTimeout(1500);
@@ -938,7 +927,7 @@ void syncDisplayPreferences(uint32_t networkStarted) {
 bool installVerifiedFirmware(const String& url, const String& expectedHash, uint32_t expectedSize) {
   WiFiClientSecure client;
   HTTPClient http;
-  if (!configureOtaHttp(http, client)) return false;
+  if (!configureVerifiedHttp(http, client)) return false;
   if (!http.begin(client, url) || http.GET() != HTTP_CODE_OK) { http.end(); return false; }
   const int length = http.getSize();
   if (length <= 0 || static_cast<uint32_t>(length) != expectedSize ||
@@ -983,7 +972,7 @@ bool installVerifiedFirmware(const String& url, const String& expectedHash, uint
 Health checkFirmware() {
   WiFiClientSecure client;
   HTTPClient http;
-  if (!configureOtaHttp(http, client)) return Health::ClockInvalid;
+  if (!configureVerifiedHttp(http, client)) return Health::ClockInvalid;
   http.useHTTP10(true);
   String mac = deviceId;
   mac.replace(":", "");
