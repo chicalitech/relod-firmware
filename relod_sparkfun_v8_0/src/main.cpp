@@ -84,9 +84,10 @@ constexpr relod::LidConfig kLidConfig{
 #if RELOD_EPD_JD79661
 using DisplayPanel = ThinkInk_213_Quadcolor_AJHE5;
 constexpr int kDisplayBusyLevel = LOW;
-// The quad-color panel's nominal refresh delay is 13 s. Allow margin while
-// retaining the existing stuck-panel backoff and bounded wake time.
-constexpr uint32_t kDisplayBusyTimeoutMs = 30000;
+// The quad-color panel's nominal refresh delay is 13 s, but RELOD-6514 measured
+// 22 s and then refreshes that completed visibly yet ran past 30 s. Allow 45 s
+// so a slow but working refresh is not treated as a stuck panel.
+constexpr uint32_t kDisplayBusyTimeoutMs = 45000;
 #else
 using DisplayPanel = ThinkInk_213_Grayscale4_MFGN;
 constexpr int kDisplayBusyLevel = HIGH;
