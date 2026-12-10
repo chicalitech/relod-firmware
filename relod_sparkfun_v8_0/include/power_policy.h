@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace relod {
@@ -43,6 +45,9 @@ constexpr int chargerWakeLevel(uint32_t mv) {
   return mv <= 600 ? 1 : (mv >= 2600 ? 0 : -1);
 }
 // Failed/ambiguous inputs get progressively less frequent checks (10 s to 5 min).
+// A charger reading that stays unclassified stops the retry wakes after this many
+// (about 10 minutes in total); a classified reading starts the count again.
+constexpr uint8_t kMaxChargerRetries = 6;
 constexpr uint64_t chargerRetryMs(uint8_t attempts) {
   return attempts >= 5 ? 300000ULL : (10000ULL << attempts);
 }
@@ -141,6 +146,37 @@ inline uint64_t nextSleepMs(uint64_t now, uint64_t reportDue, bool needsFollowup
     if (remaining > kLidRetryMs) remaining = kLidRetryMs;
   }
   return remaining < 1000 ? 1000 : remaining;
+}
+
+// Clock: give SNTP a few seconds after Wi-Fi connects; after a miss, retry on the
+// next network wake at least this long afterwards instead of hours later.
+constexpr uint32_t kClockSyncWaitMs = 5000;
+constexpr uint64_t kClockRetryMs = 15ULL * 60 * 1000;
+
+// Parse an RFC 7231 HTTP Date header ("Wed, 10 Dec 2026 06:40:21 GMT") to Unix
+// seconds, as a fallback clock source when NTP does not answer.
+inline bool parseHttpDate(const char* text, int64_t& unixSeconds) {
+  if (!text) return false;
+  static const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  int day = 0, year = 0, hour = 0, minute = 0, second = 0, month = -1;
+  char name[4] = {0};
+  if (std::sscanf(text, "%*3s, %2d %3s %4d %2d:%2d:%2d GMT", &day, name, &year,
+                  &hour, &minute, &second) != 6) return false;
+  for (int i = 0; i < 12; ++i) {
+    if (std::strcmp(name, months[i]) == 0) month = i + 1;
+  }
+  if (month < 0 || day < 1 || day > 31 || year < 2024 || year > 2200 || hour > 23 ||
+      minute > 59 || second > 60) return false;
+  // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+  const int y = year - (month <= 2);
+  const int era = y / 400;
+  const int yoe = y - era * 400;
+  const int doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  const int64_t days = int64_t(era) * 146097 + doe - 719468;
+  unixSeconds = days * 86400 + hour * 3600 + minute * 60 + second;
+  return true;
 }
 
 inline bool retryableHttp(int code) {

@@ -126,6 +126,15 @@ int main() {
   assert(relod::nextSleepMs(9000, 10000, true, retries) == 1000);
   assert(relod::nextSleepMs(0, 10000, false, retries) == 10000);
 
+  int64_t unixSeconds = 0;
+  assert(relod::parseHttpDate("Thu, 10 Dec 2026 06:40:21 GMT", unixSeconds));
+  assert(unixSeconds == 1796884821LL);
+  assert(relod::parseHttpDate("Thu, 29 Feb 2024 00:00:00 GMT", unixSeconds));
+  assert(unixSeconds == 1709164800LL);
+  assert(!relod::parseHttpDate("Thu, 10 Foo 2026 06:40:21 GMT", unixSeconds));
+  assert(!relod::parseHttpDate("garbage", unixSeconds));
+  assert(!relod::parseHttpDate(nullptr, unixSeconds));
+  assert(!relod::parseHttpDate("Thu, 01 Jan 1970 00:00:00 GMT", unixSeconds)); // Implausible.
   assert(relod::successfulHttp(200) && relod::successfulHttp(204));
   assert(!relod::successfulHttp(301) && !relod::successfulHttp(500));
   assert(relod::retryableHttp(-1) && relod::retryableHttp(408));

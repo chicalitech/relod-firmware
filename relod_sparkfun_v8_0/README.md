@@ -100,8 +100,10 @@ the wake's attempts. Failed uploads remain queued; invalid old entries eventuall
 age out through the documented overflow policy rather than an infinite flush.
 
 Time is kept through deep sleep using RTC-backed system time. NTP is attempted
-daily after a successful sync, with a maximum 1.2-second foreground wait. Failed
-time sync is eligible again after six hours. The independent RTC counter drives
+daily after a successful sync, with a maximum 5-second foreground wait. Failed
+time sync is eligible again on a network wake 15 minutes later. When the clock is
+still unset, a successful measurement POST sets it from the server's HTTP `Date`
+header (one-second precision). The independent RTC counter drives
 scheduling and sample ages, so NTP clock corrections do not change those timers.
 The opened timestamp records an observed tilted GPIO wake, not every reset or
 timer wake. It is an approximate observed opening event; it is not a lid switch.
@@ -325,8 +327,9 @@ work are reflected when that work reaches its next display update.
 
 Transitions during a refresh get a short follow-up. Ambiguous inputs, failed
 wake arming, or repeated rapid wakes use bounded retries, backing off from
-10 seconds to at most five minutes; unchanged content does not refresh the
-panel. Charger wakes remain available during lid-retry sleeps, even when
+10 seconds to at most five minutes. A charger reading that stays unclassified
+stops these retries after six wakes (about 10 minutes) until a classified reading
+returns; unchanged content does not refresh the panel. Charger wakes remain available during lid-retry sleeps, even when
 motion wakes are temporarily disabled. Display-fault backoff still applies.
 The existing LED-voltage POST fields and schema are unchanged.
 
@@ -351,7 +354,8 @@ The screen labels these separate events explicitly:
 - `Last measured: YYYY-MM-DD HH:MM` is the latest valid distance sample in the
   configured local timezone, not the server upload time. An unsuccessful
   lid/range check keeps the previous sample time. Before a valid sample it says
-  `Not yet`; before clock synchronization it shows the sample age with `no clock`.
+  `Not yet`; before clock synchronization it shows `time unknown`, which stays constant so a
+missing clock does not force a refresh on every wake.
 - `Lid opened: YYYY-MM-DD HH:MM` is the last recorded opening event. Its saved
   value can survive flashing and need not match the measurement date.
 

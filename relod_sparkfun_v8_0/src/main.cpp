@@ -480,7 +480,9 @@ String readingAge(bool valid, uint64_t capturedMs) {
 // Local time of the latest valid distance sample, independent of lid opening.
 String lastMeasuredText() {
   if (!retained.haveLastGood) return "Not yet";
-  if (!validTime()) return readingAge(true, retained.lastGood.capturedMs) + " ago (no clock)";
+  // Without a clock, keep this text constant: an "Xm ago" age changes every minute
+  // and would force a 22 s e-ink refresh on every wake.
+  if (!validTime()) return "time unknown";
   const time_t measured = time(nullptr) - (monotonicMs() - retained.lastGood.capturedMs) / 1000;
   struct tm local;
   localtime_r(&measured, &local);
@@ -737,10 +739,22 @@ void syncClockIfDue() {
   sntp_set_time_sync_notification_cb([](struct timeval*) { timeSynced = true; });
   configTzTime(kTimeZone, "pool.ntp.org", "time.nist.gov");
   const uint32_t started = millis();
-  while (!timeSynced && millis() - started < 1200) delay(20);
+  while (!timeSynced && millis() - started < relod::kClockSyncWaitMs) delay(20);
   esp_sntp_stop();
   wakeHealth.set(Subsystem::Clock, timeSynced ? Health::Ok : Health::SyncFailed);
-  if (timeSynced) retained.timeSyncDueMs = monotonicMs() + kDayMs;
+  // After a miss, try again on a later network wake instead of six hours from now.
+  retained.timeSyncDueMs = monotonicMs() + (timeSynced ? kDayMs : relod::kClockRetryMs);
+}
+
+// Fallback clock: the measurement server's HTTP Date header (one-second precision).
+void setClockFromHttpDate(const String& header) {
+  if (validTime() || header.isEmpty()) return;
+  int64_t unixSeconds = 0;
+  if (!relod::parseHttpDate(header.c_str(), unixSeconds)) return;
+  const timeval now{static_cast<time_t>(unixSeconds), 0};
+  if (settimeofday(&now, nullptr) != 0) return;
+  wakeHealth.set(Subsystem::Clock, Health::Ok);
+  Serial.println("Clock set from server Date header.");
 }
 
 // --- Reporting: preserve sample identity and keep failed uploads queued for later ---
@@ -827,8 +841,11 @@ void sendPending(uint32_t networkStarted) {
     if (!http.begin(client, kMeasurementUrl)) break;
     http.addHeader("Content-Type", "application/json");
     http.addHeader("Idempotency-Key", id); // Server support required for dedup.
+    const char* collected[] = {"Date"};
+    http.collectHeaders(collected, 1);
     const uint32_t started = millis();
     const int status = http.POST(body);
+    if (status > 0) setClockFromHttpDate(http.header("Date"));
     retained.lastPostMs = millis() - started;
     retained.lastHttpStatus = status;
     ++attempts;
@@ -1106,7 +1123,11 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   const bool greenArmed = !backoff && armChargerPin(kChargerGreenPin, charger.greenMv);
   const bool expectedYellow = relod::chargerWakeLevel(charger.yellowMv) >= 0;
   const bool expectedGreen = relod::chargerWakeLevel(charger.greenMv) >= 0;
-  const bool retry = backoff || charger.state == relod::ChargerState::Unknown ||
+  // A charger reading that stays unclassified stops retrying after a few wakes instead
+  // of waking every five minutes indefinitely.
+  const bool unknownRetry = charger.state == relod::ChargerState::Unknown &&
+      retained.chargerRetryCount < relod::kMaxChargerRetries;
+  const bool retry = backoff || unknownRetry ||
       (expectedYellow && !yellowArmed) || (expectedGreen && !greenArmed);
   const bool missedRefresh = now >= retained.displayRetryMs &&
       charger.state != retained.displayedCharger;
@@ -1114,9 +1135,9 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   uint64_t timerMs = remaining;
   if (retry) {
     timerMs = min(timerMs, relod::chargerRetryMs(retained.chargerRetryCount));
-    if (retained.chargerRetryCount < 5) ++retained.chargerRetryCount;
+    if (retained.chargerRetryCount < 255) ++retained.chargerRetryCount;
   } else {
-    retained.chargerRetryCount = 0;
+    if (charger.state != relod::ChargerState::Unknown) retained.chargerRetryCount = 0;
     if (missedRefresh) timerMs = min(timerMs, uint64_t(1000));
   }
   if (motionRearm) timerMs = min(timerMs, relod::motionRearmMs(retained.motionArmFailures));
