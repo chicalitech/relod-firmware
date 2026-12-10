@@ -25,20 +25,26 @@ production XIAO sketch are unchanged. Open **this folder** with the VS Code
    an empty queue. Require a reported SOC of at least 30%, voltage at least
    3.65 V, a strictly newer numeric version, HTTPS download URL, matching board,
    and a valid matching SHA-256. Missing battery data or metadata skips OTA.
-6. Shut down Wi-Fi before the final display refresh. Refresh once on ordinary
-   wakes, skip unchanged display content, then call `display(true)` to send the
-   e-ink controller into sleep. A bounded BUSY handler suppresses display work
-   for 24 hours after a timeout. Reset/power cycling clears that suppression.
+6. On wakes that will use Wi-Fi (other than cold boot), refresh the screen with the
+   new reading first, keeping the last known network line, so the user does not wait
+   for the upload. Shut down Wi-Fi before the final refresh, which is skipped when
+   nothing changed. Call `display(true)` to send the e-ink controller into sleep.
+   A bounded BUSY handler backs off display work after a timeout: 1 min, 5 min,
+   15 min, 1 h, then 2 h, reset by any successful refresh. Reset/power cycling
+   also clears it.
 7. Put the BMA400 into low-power mode and arm motion wake only if its interrupt
-   line is inactive. A timer always remains as a fallback.
+   line is inactive, retrying up to three times about 0.6 s apart. If it still
+   cannot be armed, wake early (30 s, backing off to 10 min) to try again instead
+   of waiting for the next report. A timer always remains as a fallback.
 
 The three-hour scheduled-report interval remains. A failed lid/range check gets
-up to six follow-ups, 15 seconds apart, with motion wake disabled (charger wake remains available). This avoids both a long awake
+up to twelve follow-ups, 8 seconds apart, with motion wake disabled (charger wake remains available). This avoids both a long awake
 wait and repeated GPIO wake storms. If the lid stays open beyond that window,
-the next opportunity is a later motion wake or the next scheduled report. A
-persistently asserted/faulty interrupt leaves timer wake as the recovery path;
-there is no promise of immediate closure detection in that fault condition.
-Qualification attempts impose a 30-second GPIO-wake cooldown; successful samples extend it from completion. Motion reports
+the next opportunity is a later motion wake or the next scheduled report. Each
+new motion wake starts a fresh set of follow-ups. A persistently asserted/faulty
+interrupt leaves the backed-off re-arm timer as the recovery path; there is no
+promise of immediate closure detection in that fault condition.
+Qualification attempts impose a 10-second GPIO-wake cooldown; successful samples extend it from completion. Motion reports
 do not push the regular three-hour deadline farther into the future.
 
 Tilted/moving/missing-sensor ordinary wakes do not initialize Wi-Fi or start
@@ -216,7 +222,7 @@ the image. Confirm skipped checks preserve the last result on a later wake.
    disabled or no matching v8 board metadata; verify serial messages and readings.
 2. Calibrate closed orientation. Test tilt, upside-down, slow movement, missing
    BMA400, missing VL53L5CX, movement during ranging, and a lid left open longer
-   than the 90-second follow-up window. Check the 30-second movement cooldown.
+   than the ~96-second follow-up window. Check the 10-second movement cooldown.
 3. Turn the router off and simulate server timeouts/4xx/5xx/429. Verify bounded
    attempts, no routine setup AP, queue overflow counters, and correct capture
    timestamps/IDs on reconnect. Verify backend dedup and stale-data handling.
@@ -360,7 +366,7 @@ A confirmed stable, closed orientation arms opening detection. The first valid
 observed tilt records one opening immediately, before range qualification ends.
 Returning to a stable closed position arms the next event. Timer follow-ups and
 range failures do not suppress this tracking, and a motion wake during the
-30-second reporting cooldown takes one acceleration reading to retain an opening.
+10-second reporting cooldown takes one acceleration reading to retain an opening.
 Opening-event tracking adds no wakeups, Wi-Fi connections, or changes to the report schedule.
 With a valid clock, opening time is persisted even when Wi-Fi is skipped.
 

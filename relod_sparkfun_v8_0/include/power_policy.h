@@ -7,8 +7,27 @@
 
 namespace relod {
 constexpr uint64_t kReportIntervalMs = 3ULL * 60 * 60 * 1000;
-constexpr uint64_t kLidRetryMs = 15000;
-constexpr uint8_t kMaxLidRetries = 6;
+// Follow-ups while the lid is open: shorter spacing so a closed lid is measured
+// sooner, with the same ~1.5 minute total window as the former 6 x 15 s.
+constexpr uint64_t kLidRetryMs = 8000;
+constexpr uint8_t kMaxLidRetries = 12;
+// After a lid check, further motion wakes only record the opening until this passes.
+constexpr uint64_t kMotionCooldownMs = 10000;
+
+// E-ink BUSY timeouts back off 1 min, 5 min, 15 min, 1 h, then 2 h, instead of a
+// fixed 24 h lockout. Any successful refresh resets the count.
+constexpr uint64_t displayBackoffMs(uint8_t failures) {
+  return failures <= 1 ? 60000ULL : failures == 2 ? 300000ULL :
+         failures == 3 ? 900000ULL : failures == 4 ? 3600000ULL : 7200000ULL;
+}
+
+// The BMA400 INT line was still high when arming motion wake: wake again soon to
+// re-arm instead of going without lid detection until the next scheduled report.
+// A persistently asserted line backs off to 10 minutes to protect the battery.
+constexpr uint64_t motionRearmMs(uint8_t failures) {
+  return failures <= 1 ? 30000ULL : failures == 2 ? 60000ULL :
+         failures == 3 ? 120000ULL : failures == 4 ? 300000ULL : 600000ULL;
+}
 
 // Calibrated to the measured MCP73833 LED-status signals on RELOD-6514.
 enum class ChargerState : uint8_t { Unknown, Unplugged, Charging, Full };

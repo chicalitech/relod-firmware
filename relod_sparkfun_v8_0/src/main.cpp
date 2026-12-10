@@ -52,7 +52,7 @@ constexpr char kTimeZone[] = "PST8PDT,M3.2.0,M11.1.0";
 constexpr uint64_t kDayMs = 24ULL * 60 * 60 * 1000;
 constexpr uint32_t kNetworkBudgetMs = 30000;
 constexpr uint32_t kGateWaitMs = 2000;
-constexpr uint32_t kRtcMagic = 0x524C0806;
+constexpr uint32_t kRtcMagic = 0x524C0807;
 constexpr uint8_t kMinValidZones = 8;
 constexpr int kMotionPin = 3;
 constexpr int kChargerYellowPin = 2;
@@ -171,6 +171,8 @@ struct Retained {
   relod::HealthSnapshot health;
   relod::DisplayPreferences displayPreferences;
   uint32_t displayedPreferencesRevision;
+  uint32_t displayTimeouts; // BUSY timeouts since the last cold boot, for the server.
+  uint8_t displayFailures, motionArmFailures; // Consecutive failures, for backoff.
 };
 static_assert(sizeof(Retained) < 3000, "Keep the RTC queue small");
 static_assert(std::is_trivial<Retained>::value, "RTC state must not reinitialize on wake");
@@ -672,9 +674,14 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   if (RELOD_DEBUG) Serial.printf("E-ink refresh: %s, update=%lu ms\n",
       relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
   if (display.timedOut) {
-    retained.displayRetryMs = monotonicMs() + kDayMs;
-    Serial.println("E-ink BUSY timeout; display disabled for 24 h or until reset.");
+    if (retained.displayFailures < 255) ++retained.displayFailures;
+    ++retained.displayTimeouts;
+    const uint64_t backoff = relod::displayBackoffMs(retained.displayFailures);
+    retained.displayRetryMs = monotonicMs() + backoff;
+    Serial.printf("E-ink BUSY timeout #%u; next refresh attempt in %lu s.\n",
+        static_cast<unsigned>(retained.displayFailures), static_cast<unsigned long>(backoff / 1000));
   } else {
+    retained.displayFailures = 0;
     retained.displayHash = hash;
     retained.displayedCharger = charger.state;
     if (!portal && outcome == Health::BusyCleared) {
@@ -799,6 +806,9 @@ String sampleBody(const Sample& sample, String& id) {
   doc["previous_http_status"] = retained.lastHttpStatus;
   doc["previous_post_ms"] = retained.lastPostMs;
   doc["previous_awake_ms"] = retained.lastAwakeMs;
+  doc["display_timeouts"] = retained.displayTimeouts;
+  doc["display_health"] = relod::healthText(retained.health.get(Subsystem::Epd));
+  doc["motion_arm_failures"] = retained.motionArmFailures;
   String body;
   serializeJson(doc, body);
   return body;
@@ -1019,26 +1029,36 @@ Health checkFirmware() {
 }
 
 // --- Sleep preparation: put peripherals to sleep and arm motion/charger wake sources ---
-bool armMotionWake() {
+bool armMotionWake(int attempts) {
   if (!accelerometerReady) {
     if (accelerometerPresent) accelerometer.setMode(BMA400_MODE_LOW_POWER);
     return false;
   }
-  bma400_wakeup_conf config{};
-  config.wakeup_ref_update = BMA400_UPDATE_ONE_TIME;
-  config.sample_count = BMA400_SAMPLE_COUNT_2;
-  config.wakeup_axes_en = BMA400_AXIS_XYZ_EN;
-  config.int_wkup_threshold = 6;
-  config.int_chan = BMA400_INT_CHANNEL_1;
-  bool ok = accelerometer.setWakeupInterrupt(&config) == BMA400_OK;
-  ok = (accelerometer.setInterruptPinMode(BMA400_INT_CHANNEL_1, BMA400_INT_PUSH_PULL_ACTIVE_1) == BMA400_OK) && ok;
-  uint16_t status = 0;
-  accelerometer.getInterruptStatus(&status);
-  ok = (accelerometer.enableInterrupt(BMA400_AUTO_WAKEUP_EN, true) == BMA400_OK) && ok;
-  ok = (accelerometer.setMode(BMA400_MODE_LOW_POWER) == BMA400_OK) && ok;
-  delay(100); // Allow the 25 Hz low-power reference to settle.
-  // Level-sensitive wake must not be armed while the line is already high.
-  return ok && digitalRead(kMotionPin) == LOW;
+  // A hand still on the lid can trip the interrupt while arming. Retry briefly,
+  // re-taking the wake reference each time, before falling back to a re-arm timer.
+  for (int attempt = 0; attempt < attempts; ++attempt) {
+    if (attempt) {
+      accelerometer.setMode(BMA400_MODE_NORMAL);
+      delay(500);
+    }
+    bma400_wakeup_conf config{};
+    config.wakeup_ref_update = BMA400_UPDATE_ONE_TIME;
+    config.sample_count = BMA400_SAMPLE_COUNT_2;
+    config.wakeup_axes_en = BMA400_AXIS_XYZ_EN;
+    config.int_wkup_threshold = 6;
+    config.int_chan = BMA400_INT_CHANNEL_1;
+    bool ok = accelerometer.setWakeupInterrupt(&config) == BMA400_OK;
+    ok = (accelerometer.setInterruptPinMode(BMA400_INT_CHANNEL_1, BMA400_INT_PUSH_PULL_ACTIVE_1) == BMA400_OK) && ok;
+    uint16_t status = 0;
+    accelerometer.getInterruptStatus(&status);
+    ok = (accelerometer.enableInterrupt(BMA400_AUTO_WAKEUP_EN, true) == BMA400_OK) && ok;
+    ok = (accelerometer.setMode(BMA400_MODE_LOW_POWER) == BMA400_OK) && ok;
+    delay(100); // Allow the 25 Hz low-power reference to settle.
+    if (!ok) return false; // Configuration failure: retrying the same writes won't help.
+    // Level-sensitive wake must not be armed while the line is already high.
+    if (digitalRead(kMotionPin) == LOW) return true;
+  }
+  return false;
 }
 
 // EXT1 supports a separate wake level for each pin: watch for the opposite level.
@@ -1058,13 +1078,21 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   const uint64_t deadline = deadlineMs ? deadlineMs : monotonicMs() + sleepMs;
   sleepImager();
   stopWiFi();
-  const bool motionReady = armMotionWake();
+  const bool motionReady = armMotionWake(allowMotion ? 3 : 1);
   esp_sleep_disable_ext1_wakeup_io(0);
   bool motionArmed = false;
   if (allowMotion && motionReady) {
     motionArmed = esp_sleep_enable_ext1_wakeup_io(1ULL << kMotionPin, ESP_EXT1_WAKEUP_ANY_HIGH) == ESP_OK;
   }
   if (allowMotion) wakeHealth.set(Subsystem::Motion, motionArmed ? Health::Ok : Health::WakeFailed);
+  // Motion wake could not be armed: plan an early timer wake to try again rather than
+  // sleeping until the next scheduled report without lid detection.
+  const bool motionRearm = allowMotion && !motionArmed;
+  if (motionRearm) {
+    if (retained.motionArmFailures < 255) ++retained.motionArmFailures;
+  } else if (allowMotion) {
+    retained.motionArmFailures = 0;
+  }
   readCharger(); // Catch a plug/unplug that happened during the e-ink refresh.
   wakeHealth.set(Subsystem::Charger,
       charger.state == relod::ChargerState::Unknown ? Health::Unclassified : Health::Ok);
@@ -1091,8 +1119,11 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
     retained.chargerRetryCount = 0;
     if (missedRefresh) timerMs = min(timerMs, uint64_t(1000));
   }
+  if (motionRearm) timerMs = min(timerMs, relod::motionRearmMs(retained.motionArmFailures));
   retained.scheduledWakeMs = deadline; // Charger wakes cannot postpone report / lid-retry deadlines.
   retained.resumeMotion = allowMotion;
+  // Any early timer wake (charger retry, missed refresh or motion re-arm) only refreshes
+  // the header and re-arms wake sources, then resumes the same deadline.
   retained.chargerRetryWake = timerMs < remaining;
   esp_sleep_enable_timer_wakeup(timerMs * 1000ULL);
   logHealth();
@@ -1187,7 +1218,10 @@ void setup() {
     return;
   }
   // 3c. Normal cycle: qualify the lid and take a distance sample only when stable.
-  retained.nextMotionMs = actionNow + 30000; // Bound repeated motion even when the lid never qualifies.
+  retained.nextMotionMs = actionNow + relod::kMotionCooldownMs; // Bound repeated motion even when the lid never qualifies.
+  // Each new lid movement gets its own set of follow-ups, even if an earlier
+  // long opening used them all up.
+  if (motionWake) retained.lidRetries = 0;
   const bool scheduledReportDue = actionNow >= retained.reportDueMs;
   if (scheduledReportDue) {
     retained.reportDueMs = actionNow + relod::kReportIntervalMs;
@@ -1209,7 +1243,7 @@ void setup() {
     retained.pending.push(sample);
     retained.pendingLid = false;
     retained.lidRetries = 0;
-    retained.nextMotionMs = monotonicMs() + 30000;
+    retained.nextMotionMs = monotonicMs() + relod::kMotionCooldownMs;
   } else {
     // Cold hardware starts in high-power idle, and firmware may have been
     // replaced while the previous image was still ranging. Initialize once
@@ -1230,8 +1264,22 @@ void setup() {
   const bool otaDue = relod::otaOpportunity(monotonicMs(), retained.otaDueMs,
       coldBoot, scheduledReportDue, measured, batteryReady, batterySoc, batteryVoltage);
   if (otaDue) retained.otaDueMs = monotonicMs() + kDayMs;
+  const bool useNetwork = measured || coldBoot || otaDue;
+  // Show the new reading before Wi-Fi, which can take up to 30 s. Keep the last known
+  // network line so the refresh after Wi-Fi is skipped when nothing else changed.
+  // Cold boots keep the original order so the setup portal can take over the screen.
+  if (useNetwork && !coldBoot) {
+    connectedForDisplay = retained.displayConnected;
+    wifiAttemptedForDisplay = retained.displayWifiAttempted;
+    ssidForDisplay = retained.displaySsid;
+    persistOpenedTime();
+    renderDisplay(stateText);
+    connectedForDisplay = false;
+    wifiAttemptedForDisplay = false;
+    ssidForDisplay = "Not connected";
+  }
   // Cold boot still offers setup/recovery even with a tilted or absent lid.
-  if (measured || coldBoot || otaDue) {
+  if (useNetwork) {
     if (connectWiFi()) {
       const uint32_t networkStarted = millis();
       syncClockIfDue();

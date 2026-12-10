@@ -40,6 +40,15 @@ static_assert(relod::chargerRetryMs(0) == 10000);
 static_assert(relod::chargerRetryMs(4) == 160000);
 static_assert(relod::chargerRetryMs(5) == 300000);
 static_assert(relod::chargerRetryMs(255) == 300000);
+static_assert(relod::displayBackoffMs(0) == 60000);
+static_assert(relod::displayBackoffMs(1) == 60000);
+static_assert(relod::displayBackoffMs(2) == 300000);
+static_assert(relod::displayBackoffMs(4) == 3600000);
+static_assert(relod::displayBackoffMs(255) == 7200000); // Never the former 24 h lockout.
+static_assert(relod::motionRearmMs(1) == 30000);
+static_assert(relod::motionRearmMs(3) == 120000);
+static_assert(relod::motionRearmMs(255) == 600000);
+static_assert(relod::kLidRetryMs * relod::kMaxLidRetries >= 90000); // Open-lid window kept.
 static_assert(relod::sleepUntilMs(50, 100) == 50);
 static_assert(relod::sleepUntilMs(100, 100) == 1);
 static_assert(relod::sleepUntilMs(101, 100) == 1); // No unsigned underflow after slow refresh.
@@ -110,8 +119,8 @@ int main() {
     assert(!gate.observe({ms * 0.0001f, 0, 1}, ms)); // Slow cumulative movement.
 
   uint8_t retries = 0;
-  for (int i = 0; i < 6; ++i) assert(relod::nextSleepMs(0, 10800000, true, retries) == 15000);
-  assert(retries == 6);
+  for (int i = 0; i < 12; ++i) assert(relod::nextSleepMs(0, 10800000, true, retries) == 8000);
+  assert(retries == 12);
   assert(relod::nextSleepMs(0, 10800000, true, retries) == 10800000);
   retries = 0;
   assert(relod::nextSleepMs(9000, 10000, true, retries) == 1000);
