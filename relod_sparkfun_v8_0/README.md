@@ -384,7 +384,7 @@ The color target uses yellow accents and red low-battery text, while the
 monochrome target keeps readable black-and-white layouts.
 
 The planned device contract is a certificate-verified
-`POST https://relod.fly.dev/device/display-settings/check-in`, authenticated
+`POST https://devices.relod.app/device/display-settings/check-in`, authenticated
 by a device-bound bearer credential in the ESP32 Preferences namespace
 `display-prefs`, key `token`. A credential must be provisioned through a
 trusted path before the firmware contacts the endpoint. Credentials are
@@ -468,3 +468,5 @@ content skips refresh and deep-sleep/wake still refreshes changed content.
 With a bench fixture holding BUSY LOW, verify the bounded timeout and backoff;
 HIGH throughout a refresh should report `no_busy_seen`, not a proven good image.
 These are required physical checks; a successful compilation cannot prove them.
+
+Firmware 8.2.1 uses devices.relod.app for measurement uploads and OTA checks. Install once by USB on devices built for the old Fly hostname. The settings check-in requires a separately deployed handler and a provisioned token.

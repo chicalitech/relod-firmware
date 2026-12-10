@@ -1,17 +1,5 @@
-# OTA trust roots
+# Device HTTPS trust roots
 
-`ota-roots.pem` contains ISRG Root X1/X2 and Amazon Root CA 1â€“4, downloaded
-from the CA operators on 2026-09-28:
+The bundle includes ISRG Root X1/X2, Amazon Root CA 1–4, and Google Trust Services R1, R3, and R4 (from the Mozilla-derived certifi bundle). Measurement uploads, authenticated display settings, OTA metadata, and binary downloads require a valid clock and verified HTTPS. Redirects are disabled. The device verifies the application size and SHA-256 before activation.
 
-- https://letsencrypt.org/certificates/
-- https://www.amazontrust.com/repository/
-
-These public trust roots authenticate both the Fly metadata connection and S3
-download. Both OTA clients require certificate and hostname validation, a valid
-clock, and HTTPS without redirects. Never replace this with `setInsecure()`.
-Review CA expiry and server chain compatibility during every hardware pilot.
-Changing roots requires a firmware release before the old chain stops working.
-
-Measurement uploads retain their existing transport behavior; this change only
-secures OTA. SHA-256 verifies downloaded bytes against the authenticated manifest.
-It is not an independent firmware signature or secure-boot implementation.
+Check the deployed certificate chain before flashing hardware or changing the hostname. A trust-root change requires a firmware release before the old chain expires.
