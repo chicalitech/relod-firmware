@@ -2,6 +2,7 @@
 #include "power_policy.h"
 #include "health.h"
 #include "ota_policy.h"
+#include "display_regions.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -49,6 +50,21 @@ static_assert(relod::motionRearmMs(1) == 30000);
 static_assert(relod::motionRearmMs(3) == 120000);
 static_assert(relod::motionRearmMs(255) == 600000);
 static_assert(relod::kLidRetryMs * relod::kMaxLidRetries >= 90000); // Open-lid window kept.
+// Region updates: windows cover the band, snapped outward to 4 sources.
+static_assert(relod::nativeWindow(relod::kInfoBand).x0 == 0);
+static_assert(relod::nativeWindow(relod::kInfoBand).x1 == 47);   // 121-75 = 46 -> 47
+static_assert(relod::nativeWindow(relod::kHeaderBand).x0 == 96); // 121-25 = 96
+static_assert(relod::nativeWindow(relod::kHeaderBand).x1 == 123); // 121 -> 123
+static_assert(relod::nativeWindow({-5, 200}).x0 == 0 && relod::nativeWindow({-5, 200}).x1 == 123);
+static_assert(relod::unionBand({0, 25}, {75, 121}).top == 0 && relod::unionBand({0, 25}, {75, 121}).bottom == 121);
+static_assert(relod::unionBand({1, 0}, {75, 121}).top == 75); // Empty band is ignored.
+static_assert(relod::unionBand({1, 0}, {1, 0}).empty());
+static_assert(relod::needsFullRefresh(true, false, false, 0, true));   // Cold boot.
+static_assert(relod::needsFullRefresh(false, true, false, 0, true));   // Setup portal.
+static_assert(relod::needsFullRefresh(false, false, true, 0, true));   // Name/coffee/layout.
+static_assert(relod::needsFullRefresh(false, false, false, 9, true));  // Every 10th refresh.
+static_assert(relod::needsFullRefresh(false, false, false, 0, false)); // Mono panel path.
+static_assert(!relod::needsFullRefresh(false, false, false, 8, true));
 static_assert(relod::sleepUntilMs(50, 100) == 50);
 static_assert(relod::sleepUntilMs(100, 100) == 1);
 static_assert(relod::sleepUntilMs(101, 100) == 1); // No unsigned underflow after slow refresh.

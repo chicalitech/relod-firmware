@@ -33,6 +33,7 @@
 #include <time.h>
 #include <type_traits>
 #include "display_preferences.h"
+#include "display_regions.h"
 #include "health.h"
 #include "power_policy.h"
 #include "release_identity.h"
@@ -52,7 +53,7 @@ constexpr char kTimeZone[] = "PST8PDT,M3.2.0,M11.1.0";
 constexpr uint64_t kDayMs = 24ULL * 60 * 60 * 1000;
 constexpr uint32_t kNetworkBudgetMs = 30000;
 constexpr uint32_t kGateWaitMs = 2000;
-constexpr uint32_t kRtcMagic = 0x524C0807;
+constexpr uint32_t kRtcMagic = 0x524C0808;
 constexpr uint8_t kMinValidZones = 8;
 constexpr int kMotionPin = 3;
 constexpr int kChargerYellowPin = 2;
@@ -112,6 +113,32 @@ class BatteryDisplay : public DisplayPanel {
   bool timedOut = false;
   bool refreshBusySeen = false;
   uint32_t refreshMs = 0;
+#if RELOD_EPD_JD79661
+  // Refresh only a full-width band of the screen from the already-drawn buffer, using
+  // the controller's partial window (PTL, 0x83). It takes as long as a full refresh,
+  // but the rest of the screen stays still. powerUp() hardware-resets the controller,
+  // so the next full refresh starts with the partial window off again.
+  void displayBand(relod::ScreenBand band) {
+    const auto window = relod::nativeWindow(band);
+    powerUp();
+    const uint8_t ptl[] = {
+        uint8_t(window.x0 >> 8), uint8_t(window.x0), uint8_t(window.x1 >> 8), uint8_t(window.x1),
+        uint8_t(window.y0 >> 8), uint8_t(window.y0), uint8_t(window.y1 >> 8), uint8_t(window.y1),
+        0x01};  // PMODE = 1: partial window on
+    EPD_command(0x83, ptl, sizeof ptl);
+    EPD_command(0x10, false);  // Data start: window contents only.
+    dcHigh();
+    constexpr int16_t kRowBytes = 32;  // 128 native sources, 2 bits per pixel.
+    for (int16_t y = window.y0; y <= window.y1; ++y) {
+      for (int16_t b = window.x0 >> 2; b <= (window.x1 >> 2); ++b) {
+        SPItransfer(buffer1[b + y * kRowBytes]);
+      }
+    }
+    csHigh();
+    update();
+    powerDown();
+  }
+#endif
  protected:
   void update() override {
     refreshBusySeen = false;
@@ -153,7 +180,7 @@ struct Retained {
   uint32_t magic, session, sequence;
   uint64_t reportDueMs, otaDueMs, timeSyncDueMs, nextMotionMs;
   uint64_t lastOpenedMs;
-  uint32_t skipped, displayHash;
+  uint32_t skipped;
   uint64_t displayRetryMs;
   int lastHttpStatus;
   uint32_t lastPostMs, lastAwakeMs;
@@ -173,6 +200,9 @@ struct Retained {
   relod::DisplayPreferences displayPreferences;
   uint32_t displayedPreferencesRevision;
   uint32_t displayTimeouts; // BUSY timeouts since the last cold boot, for the server.
+  // Per-region content hashes of what the panel shows, for region updates.
+  uint32_t displayFrameHash, displayHeaderHash, displayTempHash, displayInfoHash;
+  uint8_t displayPartialCount; // Window refreshes since the last full refresh.
   uint8_t displayFailures, motionArmFailures; // Consecutive failures, for backoff.
 };
 static_assert(sizeof(Retained) < 3000, "Keep the RTC queue small");
@@ -638,16 +668,29 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   const String measured = lastMeasuredText();
   const bool lowBattery = std::isfinite(soc) && soc <= 20 && !charging &&
       charger.state != relod::ChargerState::Full;
-  const uint32_t hash = hashText(String(prefs.revision) + "|" + name + "|" + coffee + "|" +
-      stateText + "|" + network + "|" + temp + prefs.temperatureUnit + "|" + humidity +
-      "|" + String(batteryFill) + "|" + opened + "|" + measured +
-      (wifiAvailable ? "wifi-on" : "wifi-off") + (charging ? "charging" : "not-charging") +
-      (lowBattery ? "low" : "normal"));
-  if (!coldBoot && retained.displayHash == hash) {
+  // Hash each screen region separately so only changed regions are refreshed. The
+  // frame (name, coffee, layout, setup portal) needs a full refresh when it changes.
+  const bool kitchen = prefs.layout == relod::DisplayLayout::KitchenDashboard;
+  const String climateText = temp + prefs.temperatureUnit + "|" + humidity;
+  const uint32_t frameHash = hashText((portal ? "portal|" + setupSsid : String("screen")) + "|" +
+      String(prefs.revision) + "|" + name + "|" + coffee + "|" + String(static_cast<int>(prefs.layout)));
+  const uint32_t headerHash = hashText(String(batteryFill) + (wifiAvailable ? "|wifi-on" : "|wifi-off") +
+      (charging ? "|charging" : "|not-charging"));
+  const uint32_t tempHash = hashText(kitchen ? climateText : String("-"));
+  const uint32_t infoHash = hashText((kitchen ? String("-") : climateText) + "|" + network + "|" +
+      measured + "|" + opened + "|" + stateText + (lowBattery ? "|low" : "|normal"));
+  const bool frameChanged = frameHash != retained.displayFrameHash;
+  relod::ScreenBand dirty{1, 0};
+  if (headerHash != retained.displayHeaderHash) dirty = relod::unionBand(dirty, relod::kHeaderBand);
+  if (tempHash != retained.displayTempHash) dirty = relod::unionBand(dirty, relod::kKitchenTempBand);
+  if (infoHash != retained.displayInfoHash) dirty = relod::unionBand(dirty, relod::kInfoBand);
+  if (!coldBoot && !frameChanged && dirty.empty()) {
     if (RELOD_DEBUG) Serial.println("E-ink refresh skipped: unchanged");
     retained.displayedCharger = charger.state;
     return;
   }
+  const bool fullRefresh = relod::needsFullRefresh(coldBoot, portal, frameChanged,
+      retained.displayPartialCount, RELOD_EPD_JD79661);
   if (!displayReady) {
     SPI.begin(19, -1, 4, 5);
     display.begin();
@@ -669,13 +712,24 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
     drawDisplayContent(prefs.layout, coffee, temperature, "RH " + humidity + "%",
                        stateText, network, measured, opened, lowBattery);
   }
-  // The installed EPD API defaults to display(false), which leaves it awake.
-  display.display(true);
+#if RELOD_EPD_JD79661
+  if (!fullRefresh) {
+    display.displayBand(dirty);
+  } else
+#endif
+  {
+    // The installed EPD API defaults to display(false), which leaves it awake.
+    display.display(true);
+  }
   const auto outcome = display.timedOut ? Health::BusyTimeout :
       (display.refreshBusySeen ? Health::BusyCleared : Health::NoBusySeen);
   wakeHealth.set(Subsystem::Epd, outcome);
-  if (RELOD_DEBUG) Serial.printf("E-ink refresh: %s, update=%lu ms\n",
-      relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
+  if (RELOD_DEBUG) {
+    if (fullRefresh) Serial.printf("E-ink full refresh: %s, update=%lu ms\n",
+        relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
+    else Serial.printf("E-ink window refresh rows %d-%d: %s, update=%lu ms\n", dirty.top,
+        dirty.bottom, relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
+  }
   if (display.timedOut) {
     if (retained.displayFailures < 255) ++retained.displayFailures;
     ++retained.displayTimeouts;
@@ -683,9 +737,15 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
     retained.displayRetryMs = monotonicMs() + backoff;
     Serial.printf("E-ink BUSY timeout #%u; next refresh attempt in %lu s.\n",
         static_cast<unsigned>(retained.displayFailures), static_cast<unsigned long>(backoff / 1000));
+    retained.displayFrameHash = 0; // Panel state unknown: the next refresh is a full one.
   } else {
     retained.displayFailures = 0;
-    retained.displayHash = hash;
+    retained.displayFrameHash = frameHash;
+    retained.displayHeaderHash = headerHash;
+    retained.displayTempHash = tempHash;
+    retained.displayInfoHash = infoHash;
+    retained.displayPartialCount = fullRefresh ? 0 :
+        static_cast<uint8_t>(retained.displayPartialCount + 1);
     retained.displayedCharger = charger.state;
     if (!portal && outcome == Health::BusyCleared) {
       retained.displayedPreferencesRevision = prefs.revision;

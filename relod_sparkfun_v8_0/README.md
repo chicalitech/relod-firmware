@@ -29,6 +29,12 @@ production XIAO sketch are unchanged. Open **this folder** with the VS Code
    new reading first, keeping the last known network line, so the user does not wait
    for the upload. Shut down Wi-Fi before the final refresh, which is skipped when
    nothing changed. Call `display(true)` to send the e-ink controller into sleep.
+   On the quad-color JD79661 panel, small changes refresh only the changed band
+   (header icons, kitchen temperatures, or the info lines) through the controller's
+   partial window (PTL, 0x83); the rest of the screen stays still. A window takes
+   as long as a full refresh (~22-40 s on RELOD-6514), so this is about not
+   flashing the whole screen, not speed. Name, coffee, layout or setup-portal
+   changes, cold boots, a prior timeout and every 10th refresh use a full refresh.
    A bounded BUSY handler backs off display work after a timeout: 1 min, 5 min,
    15 min, 1 h, then 2 h, reset by any successful refresh. Reset/power cycling
    also clears it.
