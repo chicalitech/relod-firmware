@@ -15,6 +15,9 @@ production XIAO sketch are unchanged. Open **this folder** with the VS Code
    check again after reading it. Reject inadequate frames rather than fabricating
    an all-zero measurement. At least 8 of 64 zones must have status 5 or 9, a
    detected target, and distance in the open interval (0, 3500) mm.
+   After a deep-sleep wake in which the sensor was left asleep with its firmware,
+   resume it (wake, confirm 8x8 at 15 Hz) instead of re-uploading the ~86 KB
+   firmware; any reset, mismatch or I2C error falls back to the full start.
 3. Stop and sleep the imager immediately, including partial failure paths.
    Read climate once per ordinary wake, independently of lid/range success; read
    battery once per ordinary wake as well. Do not quick-start the
@@ -35,7 +38,8 @@ production XIAO sketch are unchanged. Open **this folder** with the VS Code
    as long as a full refresh (~22-40 s on RELOD-6514), so this is about not
    flashing the whole screen, not speed. Name, coffee, layout or setup-portal
    changes, cold boots, a prior timeout and every 10th refresh use a full refresh.
-   A bounded BUSY handler backs off display work after a timeout: 1 min, 5 min,
+   While BUSY is asserted and the radio is off, the CPU light-sleeps until BUSY
+   clears (not in debug builds). A bounded BUSY handler backs off display work after a timeout: 1 min, 5 min,
    15 min, 1 h, then 2 h, reset by any successful refresh. Reset/power cycling
    also clears it.
 7. Put the BMA400 into low-power mode and arm motion wake only if its interrupt

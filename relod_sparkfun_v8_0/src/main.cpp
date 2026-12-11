@@ -154,9 +154,34 @@ class BatteryDisplay : public DisplayPanel {
     const uint32_t started = millis();
     while (digitalRead(EPD_BUSY_PIN) == kDisplayBusyLevel) {
       if (refreshing) refreshBusySeen = true;
-      if (millis() - started >= kDisplayBusyTimeoutMs) { timedOut = true; break; }
-      delay(10);
+      const uint32_t elapsed = millis() - started;
+      if (elapsed >= kDisplayBusyTimeoutMs) { timedOut = true; break; }
+      if (!sleepUntilNotBusy(kDisplayBusyTimeoutMs - elapsed)) delay(10);
     }
+  }
+
+ private:
+  // The panel runs its own waveform for 22-40 s; the CPU only waits for BUSY to
+  // clear. Light sleep (GPIO + timer wake) keeps pins and RAM, so the wait costs
+  // a fraction of the awake current. Skipped with the radio on (setup portal)
+  // and in debug builds, where USB serial must stay attached.
+  static bool sleepUntilNotBusy(uint32_t maxMs) {
+#if RELOD_DEBUG
+    (void)maxMs;
+    return false;
+#else
+    if (WiFi.getMode() != WIFI_OFF) return false;
+    const auto pin = static_cast<gpio_num_t>(EPD_BUSY_PIN);
+    const auto ready = kDisplayBusyLevel == LOW ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
+    if (gpio_wakeup_enable(pin, ready) != ESP_OK) return false;
+    bool slept = esp_sleep_enable_gpio_wakeup() == ESP_OK &&
+        esp_sleep_enable_timer_wakeup(uint64_t(maxMs) * 1000ULL) == ESP_OK &&
+        esp_light_sleep_start() == ESP_OK;
+    gpio_wakeup_disable(pin);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    return slept;
+#endif
   }
 
  private:
@@ -208,6 +233,10 @@ struct Retained {
 static_assert(sizeof(Retained) < 3000, "Keep the RTC queue small");
 static_assert(std::is_trivial<Retained>::value, "RTC state must not reinitialize on wake");
 RTC_DATA_ATTR Retained retained{};
+// True only while the distance sensor holds its firmware in sleep mode. Deep
+// sleep keeps the sensor powered, so the next wake can resume it instead of
+// re-uploading ~86 KB over I2C. Any reset or power loss reinitializes it to false.
+RTC_DATA_ATTR bool tofFirmwareResident = false;
 
 // --- Per-wake objects and scratch data (recreated after every deep-sleep wake) ---
 SparkFun_VL53L5CX imager;
@@ -218,6 +247,7 @@ Adafruit_Si7021 climate;
 BatteryDisplay display;
 bool accelerometerPresent = false;
 bool accelerometerReady = false, imagerAttempted = false, imagerRunning = false;
+bool imagerLoaded = false; // Sensor firmware is known to be running this wake.
 bool batteryReady = false, displayReady = false;
 bool coldBoot = true;
 bool connectedForDisplay = false;
@@ -316,15 +346,78 @@ void sleepImager() {
   if (!slept) {
     Serial.println("Warning: distance sensor did not acknowledge sleep; inspect sleep current.");
   }
+  tofFirmwareResident = imagerLoaded && slept;
   imagerRunning = false;
   imagerAttempted = false;
+  imagerLoaded = false;
+}
+
+constexpr uint8_t kImagerResolution = 64;
+constexpr uint8_t kImagerFrequencyHz = 15;
+
+void releaseImagerObjects() {
+  delete imager.Dev;
+  delete imager.VL53L5CX_i2c;
+  imager.Dev = nullptr;
+  imager.VL53L5CX_i2c = nullptr;
+}
+
+// Full start: SparkFun begin() reboots the sensor and uploads its firmware.
+bool beginImager() {
+  releaseImagerObjects(); // begin() allocates fresh objects on every call.
+  imagerLoaded = imager.begin(0x29, Wire);
+  return imagerLoaded;
+}
+
+// The vendored ULD wake poll never times out. Only wake a sensor that still
+// reports our sleep command (register 0x09 == 0x02), and bound the wait.
+bool wakeSleepingImager() {
+  VL53L5CX_Platform* platform = &imager.Dev->platform;
+  uint8_t value = 0;
+  bool awake = false;
+  if (WrByte(platform, 0x7FFF, 0x00) == 0 && RdByte(platform, 0x0009, &value) == 0 &&
+      value == 0x02 && WrByte(platform, 0x0009, 0x04) == 0) {
+    for (int attempt = 0; attempt < 50 && !awake; ++attempt) {
+      awake = RdByte(platform, 0x0006, &value) == 0 && (value & 0x01);
+      if (!awake) delay(10);
+    }
+  }
+  WrByte(platform, 0x7FFF, 0x02);
+  return awake;
+}
+
+// Warm start: the sensor slept with firmware and configuration retained, so wake
+// it and confirm the configuration instead of rebooting it. Any mismatch or I2C
+// error returns false and the caller falls back to the full start.
+bool resumeImager() {
+  if (!tofFirmwareResident) return false;
+  tofFirmwareResident = false; // Re-armed only by a successful sleepImager().
+  releaseImagerObjects();
+  imager.VL53L5CX_i2c = new SparkFun_VL53L5CX_IO();
+  imager.Dev = new VL53L5CX_Configuration();
+  imager.Dev->platform.VL53L5CX_i2c = imager.VL53L5CX_i2c;
+  if (!imager.VL53L5CX_i2c->begin(0x29, Wire)) return false;
+  if (!wakeSleepingImager()) return false;
+  uint8_t resolution = 0, frequency = 0;
+  if (vl53l5cx_get_resolution(imager.Dev, &resolution) != 0 || resolution != kImagerResolution) return false;
+  if (vl53l5cx_get_ranging_frequency_hz(imager.Dev, &frequency) != 0 || frequency != kImagerFrequencyHz) return false;
+  imagerLoaded = true;
+  return true;
 }
 
 Health configureImager() {
   imagerAttempted = true;
-  if (!imager.begin(0x29, Wire)) return Health::InitFailed;
+  const uint32_t started = millis();
+  if (resumeImager()) {
+    Serial.printf("Distance sensor resumed in %lu ms.\n", static_cast<unsigned long>(millis() - started));
+    return Health::Ok;
+  }
+  if (!beginImager()) return Health::InitFailed;
   if (!imager.setPowerMode(SF_VL53L5CX_POWER_MODE::WAKEUP)) return Health::WakeFailed;
-  if (!imager.setResolution(64) || !imager.setRangingFrequency(15)) return Health::ConfigFailed;
+  if (!imager.setResolution(kImagerResolution) || !imager.setRangingFrequency(kImagerFrequencyHz)) {
+    return Health::ConfigFailed;
+  }
+  Serial.printf("Distance sensor started in %lu ms.\n", static_cast<unsigned long>(millis() - started));
   return Health::Ok;
 }
 
@@ -1332,7 +1425,7 @@ void setup() {
     // solely to issue a reliable sleep command; never start a range here.
     if (coldBoot && !horizontal) {
       imagerAttempted = true;
-      if (!imager.begin(0x29, Wire)) wakeHealth.set(Subsystem::Tof, Health::InitFailed);
+      if (!beginImager()) wakeHealth.set(Subsystem::Tof, Health::InitFailed);
       sleepImager();
     }
     ++retained.skipped;
