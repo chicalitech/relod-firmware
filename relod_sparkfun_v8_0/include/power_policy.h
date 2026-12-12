@@ -3,12 +3,33 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace relod {
 constexpr uint64_t kReportIntervalMs = 3ULL * 60 * 60 * 1000;
-constexpr uint64_t kLidRetryMs = 15000;
-constexpr uint8_t kMaxLidRetries = 6;
+// Follow-ups while the lid is open: shorter spacing so a closed lid is measured
+// sooner, with the same ~1.5 minute total window as the former 6 x 15 s.
+constexpr uint64_t kLidRetryMs = 8000;
+constexpr uint8_t kMaxLidRetries = 12;
+// After a lid check, further motion wakes only record the opening until this passes.
+constexpr uint64_t kMotionCooldownMs = 10000;
+
+// E-ink BUSY timeouts back off 1 min, 5 min, 15 min, 1 h, then 2 h, instead of a
+// fixed 24 h lockout. Any successful refresh resets the count.
+constexpr uint64_t displayBackoffMs(uint8_t failures) {
+  return failures <= 1 ? 60000ULL : failures == 2 ? 300000ULL :
+         failures == 3 ? 900000ULL : failures == 4 ? 3600000ULL : 7200000ULL;
+}
+
+// The BMA400 INT line was still high when arming motion wake: wake again soon to
+// re-arm instead of going without lid detection until the next scheduled report.
+// A persistently asserted line backs off to 10 minutes to protect the battery.
+constexpr uint64_t motionRearmMs(uint8_t failures) {
+  return failures <= 1 ? 30000ULL : failures == 2 ? 60000ULL :
+         failures == 3 ? 120000ULL : failures == 4 ? 300000ULL : 600000ULL;
+}
 
 // Calibrated to the measured MCP73833 LED-status signals on RELOD-6514.
 enum class ChargerState : uint8_t { Unknown, Unplugged, Charging, Full };
@@ -24,6 +45,9 @@ constexpr int chargerWakeLevel(uint32_t mv) {
   return mv <= 600 ? 1 : (mv >= 2600 ? 0 : -1);
 }
 // Failed/ambiguous inputs get progressively less frequent checks (10 s to 5 min).
+// A charger reading that stays unclassified stops the retry wakes after this many
+// (about 10 minutes in total); a classified reading starts the count again.
+constexpr uint8_t kMaxChargerRetries = 6;
 constexpr uint64_t chargerRetryMs(uint8_t attempts) {
   return attempts >= 5 ? 300000ULL : (10000ULL << attempts);
 }
@@ -122,6 +146,37 @@ inline uint64_t nextSleepMs(uint64_t now, uint64_t reportDue, bool needsFollowup
     if (remaining > kLidRetryMs) remaining = kLidRetryMs;
   }
   return remaining < 1000 ? 1000 : remaining;
+}
+
+// Clock: give SNTP a few seconds after Wi-Fi connects; after a miss, retry on the
+// next network wake at least this long afterwards instead of hours later.
+constexpr uint32_t kClockSyncWaitMs = 5000;
+constexpr uint64_t kClockRetryMs = 15ULL * 60 * 1000;
+
+// Parse an RFC 7231 HTTP Date header ("Wed, 10 Dec 2026 06:40:21 GMT") to Unix
+// seconds, as a fallback clock source when NTP does not answer.
+inline bool parseHttpDate(const char* text, int64_t& unixSeconds) {
+  if (!text) return false;
+  static const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  int day = 0, year = 0, hour = 0, minute = 0, second = 0, month = -1;
+  char name[4] = {0};
+  if (std::sscanf(text, "%*3s, %2d %3s %4d %2d:%2d:%2d GMT", &day, name, &year,
+                  &hour, &minute, &second) != 6) return false;
+  for (int i = 0; i < 12; ++i) {
+    if (std::strcmp(name, months[i]) == 0) month = i + 1;
+  }
+  if (month < 0 || day < 1 || day > 31 || year < 2024 || year > 2200 || hour > 23 ||
+      minute > 59 || second > 60) return false;
+  // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+  const int y = year - (month <= 2);
+  const int era = y / 400;
+  const int yoe = y - era * 400;
+  const int doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  const int64_t days = int64_t(era) * 146097 + doe - 719468;
+  unixSeconds = days * 86400 + hour * 3600 + minute * 60 + second;
+  return true;
 }
 
 inline bool retryableHttp(int code) {
