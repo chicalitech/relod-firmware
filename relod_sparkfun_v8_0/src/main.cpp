@@ -94,6 +94,11 @@ using DisplayPanel = ThinkInk_213_Grayscale4_MFGN;
 constexpr int kDisplayBusyLevel = HIGH;
 constexpr uint32_t kDisplayBusyTimeoutMs = 12000;
 #endif
+// Previous wake's display timing, printed on the next wake: USB serial does not
+// survive light sleep, so the wake that measured it often cannot print it.
+RTC_DATA_ATTR uint32_t lastRefreshMs = 0, lastLightSleepMs = 0;
+uint32_t lightSleepMs = 0; // This wake's time in BUSY light sleep.
+
 class BatteryDisplay : public DisplayPanel {
  public:
 #if RELOD_EPD_JD79661
@@ -174,9 +179,11 @@ class BatteryDisplay : public DisplayPanel {
     const auto pin = static_cast<gpio_num_t>(EPD_BUSY_PIN);
     const auto ready = kDisplayBusyLevel == LOW ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
     if (gpio_wakeup_enable(pin, ready) != ESP_OK) return false;
+    const uint32_t before = millis();
     bool slept = esp_sleep_enable_gpio_wakeup() == ESP_OK &&
         esp_sleep_enable_timer_wakeup(uint64_t(maxMs) * 1000ULL) == ESP_OK &&
         esp_light_sleep_start() == ESP_OK;
+    if (slept) lightSleepMs += millis() - before;
     gpio_wakeup_disable(pin);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
@@ -1303,6 +1310,8 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   esp_sleep_enable_timer_wakeup(timerMs * 1000ULL);
   logHealth();
   retained.lastAwakeMs = millis();
+  lastRefreshMs = display.refreshMs;
+  lastLightSleepMs = lightSleepMs;
   Serial.printf("Charger: %s, yellow=%lu mV, green=%lu mV, wake=%s\n",
       chargerStateText(charger.state), static_cast<unsigned long>(charger.yellowMv),
       static_cast<unsigned long>(charger.greenMv), yellowArmed || greenArmed ? "on" : "off");
@@ -1336,6 +1345,9 @@ void setup() {
   deviceId = macText;
   Serial.printf("Relod %s, wake=%d\n", kVersion, esp_sleep_get_wakeup_cause());
   Serial.println(relod::kReleaseIdentity);
+  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms\n",
+      static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(retained.lastAwakeMs),
+      static_cast<unsigned long>(lastRefreshMs), static_cast<unsigned long>(lastLightSleepMs));
   analogReadResolution(12);
   Wire.begin();
   Wire.setClock(400000);
