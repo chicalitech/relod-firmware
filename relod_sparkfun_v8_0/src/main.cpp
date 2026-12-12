@@ -1305,9 +1305,17 @@ bool armMotionWake(int attempts) {
 // --- Lid watch: keep catching lid movement for the rest of the wake ---
 // Armed once the lid check is done. armMotionWake() leaves the BMA400 in low-power
 // mode with auto-wakeup, so a movement raises INT1 and switches it to normal mode.
+// Time the motion interrupt was last armed with the lid still (0: not armed cleanly).
+uint32_t lidQuietSinceMs = 0;
+
+void rearmLidWatch() {
+  // A lid still moving leaves INT1 high: serviceLidWatch() retries.
+  lidQuietSinceMs = armMotionWake(1) ? max<uint32_t>(millis(), 1) : 0;
+}
+
 void startLidWatch() {
   if (!accelerometerReady) return;
-  armMotionWake(1); // A lid still moving leaves INT1 high: serviceLidWatch() retries.
+  rearmLidWatch();
   lidWatchArmed = true;
 }
 
@@ -1326,7 +1334,19 @@ bool lidMotionFired() {
 // for a moment so readAcceleration() records a closed-to-tilted opening, accept a
 // level lid as closed again, then re-arm for the next movement.
 void serviceLidWatch() {
-  if (!lidWatchArmed || !lidMotionFired()) return;
+  if (!lidWatchArmed) return;
+  if (!lidMotionFired()) {
+    // No motion since the interrupt was armed with the lid still. If an opening is
+    // still open on record and the lid now reads level, it was closed (for example
+    // before the watch started): confirm it, so the next opening is recorded.
+    if (retained.lidEvents.openingActive && lidQuietSinceMs &&
+        millis() - lidQuietSinceMs >= kLidConfig.stableMs && readAcceleration() &&
+        relod::horizontal(acceleration, kLidConfig)) {
+      retained.lidEvents.confirmClosed();
+      if (lidWatchStats.closes < 255) ++lidWatchStats.closes;
+    }
+    return;
+  }
   lidMotionDuringWake = true;
   if (lidWatchStats.motions < 255) ++lidWatchStats.motions;
   const bool hadOpened = retained.haveOpened;
@@ -1357,7 +1377,7 @@ void serviceLidWatch() {
   }
   Serial.printf("Lid watch: motion, opened=%s, closed=%s\n", lidOpenedDuringWake ? "yes" : "no",
       closed ? "yes" : "no");
-  armMotionWake(1);
+  rearmLidWatch();
 }
 
 // Before deep sleep: an opening seen during this wake, or a lid still tilted after
