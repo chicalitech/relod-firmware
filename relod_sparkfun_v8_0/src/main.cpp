@@ -105,7 +105,7 @@ uint32_t lightSleepMs = 0; // This wake's time in BUSY light sleep.
 // rest of the wake, so an opening during Wi-Fi or the ~40 s e-ink refresh is still
 // recorded. Defined with the lid code below.
 constexpr uint32_t kLidWatchSliceMs = 2000;   // Longest light-sleep slice while watching.
-constexpr uint32_t kLidWatchSampleMs = 1500;  // Lid sampling after motion fires.
+constexpr uint32_t kLidWatchSampleMs = 5000;  // Longest lid sampling after motion fires.
 bool lidWatchArmed = false;
 // This wake's lid-watch activity, printed on the next wake with the timing line.
 struct LidWatchStats { uint8_t motions, openings, closes; };
@@ -1336,12 +1336,18 @@ void serviceLidWatch() {
   relod::LidGate gate(kLidConfig);
   bool closed = false;
   const uint32_t started = millis();
+  // Sample until the movement settles: the lid is back level and still (the gate
+  // needs 750 ms), or an opening was recorded. Stopping at a fixed 1.5 s missed
+  // closes that took longer to settle, which left the next opening unrecorded.
+  bool opened = false;
   do {
     const bool ok = readAcceleration();
     closed = gate.observe(acceleration, millis(), ok);
+    opened = retained.haveOpened && (!hadOpened || retained.lastOpenedMs != openedBefore);
+    if (closed || opened) break;
     delay(50);
   } while (millis() - started < kLidWatchSampleMs);
-  if (retained.haveOpened && (!hadOpened || retained.lastOpenedMs != openedBefore)) {
+  if (opened) {
     lidOpenedDuringWake = true;
     if (lidWatchStats.openings < 255) ++lidWatchStats.openings;
   }
