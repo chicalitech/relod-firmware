@@ -1484,6 +1484,13 @@ void setup() {
   // 5. Save the opening time, refresh the screen, and schedule the next wake.
   stopWiFi(); // Display refresh does not need the radio.
   persistOpenedTime(); // Record openings with a valid clock even when Wi-Fi is skipped.
+  if (!useNetwork) {
+    // No Wi-Fi this wake: keep showing the last known network state, so the header
+    // icon does not flip and widen a band refresh to the whole screen.
+    connectedForDisplay = retained.displayConnected;
+    wifiAttemptedForDisplay = retained.displayWifiAttempted;
+    ssidForDisplay = retained.displaySsid;
+  }
   renderDisplay(stateText);
   if (updated) {
     // Sensors and display have already been put to sleep before rebooting.
