@@ -1345,9 +1345,6 @@ void setup() {
   deviceId = macText;
   Serial.printf("Relod %s, wake=%d\n", kVersion, esp_sleep_get_wakeup_cause());
   Serial.println(relod::kReleaseIdentity);
-  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms\n",
-      static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(retained.lastAwakeMs),
-      static_cast<unsigned long>(lastRefreshMs), static_cast<unsigned long>(lastLightSleepMs));
   analogReadResolution(12);
   Wire.begin();
   Wire.setClock(400000);
@@ -1419,6 +1416,10 @@ void setup() {
   Serial.printf("Lid acceleration: %.3f %.3f %.3f g; stable=%s\n", acceleration.x,
                 acceleration.y, acceleration.z, horizontal ? "yes" : "no");
   Serial.printf("Lid event: wake=%d, opened=%s\n", esp_sleep_get_wakeup_cause(), lastOpenedText().c_str());
+  // Printed here, not at boot: USB serial reconnects ~1.5 s after each wake.
+  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms\n",
+      static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(retained.lastAwakeMs),
+      static_cast<unsigned long>(lastRefreshMs), static_cast<unsigned long>(lastLightSleepMs));
   Sample sample{};
   const bool measured = horizontal && takeDistanceSample(sample);
   readClimate();
