@@ -32,6 +32,8 @@ production XIAO sketch are unchanged. Open **this folder** with the VS Code
    new reading first, keeping the last known network line, so the user does not wait
    for the upload. Shut down Wi-Fi before the final refresh, which is skipped when
    nothing changed. Call `display(true)` to send the e-ink controller into sleep.
+   The bottom of every layout is a framed two-tile card (Opened | Measured) that fills
+   the info refresh band, so a band refresh reads as that card updating.
    On the quad-color JD79661 panel, small changes refresh only the changed band
    (header icons, kitchen temperatures, or the info lines) through the controller's
    partial window (PTL, 0x83); the rest of the screen stays still. A window takes

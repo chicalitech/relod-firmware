@@ -753,6 +753,73 @@ void displayCoffeeTitle(const String& text, int16_t x, int16_t baseline, uint16_
   displayText(text, x, baseline, width, font);
 }
 
+// Split "first, rest" into two lines; text without ", " stays on the first line.
+void splitPair(const String& text, String& first, String& rest) {
+  const int comma = text.indexOf(", ");
+  first = comma < 0 ? text : text.substring(0, comma);
+  rest = comma < 0 ? String() : text.substring(comma + 2);
+  if (first.length()) first.setCharAt(0, toupper(first[0]));
+}
+
+// Opened text is "YYYY-MM-DD HH:MM" (or a fallback word): big time, small day.
+void splitOpened(const String& text, String& clock, String& day) {
+  if (text.length() == 16 && text[4] == '-' && text[13] == ':') {
+    clock = text.substring(11);
+    const time_t now = time(nullptr);
+    struct tm today;
+    localtime_r(&now, &today);
+    char todayText[11], yesterdayText[11];
+    strftime(todayText, sizeof(todayText), "%Y-%m-%d", &today);
+    const time_t earlier = now - 86400;
+    struct tm yesterday;
+    localtime_r(&earlier, &yesterday);
+    strftime(yesterdayText, sizeof(yesterdayText), "%Y-%m-%d", &yesterday);
+    const String date = text.substring(0, 10);
+    day = date == todayText ? "today" : (date == yesterdayText ? "yesterday" : date);
+  } else {
+    clock = text;
+    day = "";
+  }
+}
+
+// Bottom card: two framed tiles (Opened | Measured) that exactly fill the info
+// refresh band, so a band refresh reads as one widget updating rather than a glitch.
+void drawStatusCard(bool showClimate, const String& temp, const String& humidity,
+                    const String& state, const String& network, const String& measured,
+                    const String& opened, bool lowBattery, uint16_t alertColor) {
+  constexpr int16_t top = 76, bottom = 121, divider = 125;
+  display.drawRect(3, top, 244, bottom - top + 1, EPD_BLACK);
+  display.drawLine(divider, top + 3, divider, bottom - 3, EPD_BLACK);
+  String openedClock, openedDay, measuredDay, measuredPart;
+  splitOpened(opened, openedClock, openedDay);
+  splitPair(measured, measuredDay, measuredPart);
+  display.setTextColor(alertColor);
+  displayText("OPENED", 8, top + 3, 112, nullptr);
+  displayText("MEASURED", divider + 5, top + 3, 112, nullptr);
+  display.setTextColor(EPD_BLACK);
+  displayText(openedClock, 8, top + 25, 112, &FreeSansBold9pt7b);
+  displayText(measuredDay, divider + 5, top + 25, 112, &FreeSansBold9pt7b);
+  displayText(openedDay, 8, top + 28, 112, nullptr);
+  displayText(measuredPart, divider + 5, top + 28, 112, nullptr);
+  // Bottom line, left: what needs attention (battery first, then a lid/range problem).
+  const bool normalState = state == "Lid ready - measured";
+  if (lowBattery || !normalState) {
+    display.setTextColor(lowBattery ? alertColor : EPD_BLACK);
+    displayText(lowBattery ? "LOW BATTERY" : state, 8, top + 37, 112, nullptr);
+    display.setTextColor(EPD_BLACK);
+  }
+  // Bottom line, right: climate (unless the kitchen layout already shows it) and Wi-Fi.
+  String shortTemp = temp;
+  shortTemp.replace("Temp ", "");
+  String shortHumidity = humidity;
+  shortHumidity.replace("RH ", "");
+  String shortNetwork = network == "Wi-Fi sleeping" ? String() :
+      (network == "Wi-Fi connected" ? String("Wi-Fi") : network);
+  String line = showClimate ? shortTemp + " " + shortHumidity : String();
+  if (shortNetwork.length()) line += (line.length() ? "  " : "") + shortNetwork;
+  displayText(line, divider + 5, top + 37, 112, nullptr);
+}
+
 void drawDisplayContent(relod::DisplayLayout layout, const String& coffee, const String& temp,
                         const String& humidity, const String& state, const String& network,
                         const String& measured, const String& opened, bool lowBattery) {
@@ -779,18 +846,8 @@ void drawDisplayContent(relod::DisplayLayout layout, const String& coffee, const
       displayCoffeeTitle(coffee, 11, 52, 229);
       break;
   }
-  if (layout != relod::DisplayLayout::KitchenDashboard) {
-    displayText(temp + "  /  " + humidity, 6, 75, 164, nullptr);
-  }
-  if (lowBattery) {
-    display.setTextColor(red);
-    displayText("LOW BATTERY", 174, 75, 72, nullptr);
-    display.setTextColor(EPD_BLACK);
-  }
-  displayText(network, 6, 85, 238, nullptr);
-  displayText("Measured: " + measured, 6, 95, 238, nullptr);
-  displayText("Opened: " + opened, 6, 105, 238, nullptr);
-  displayText(state, 6, 115, 238, nullptr);
+  drawStatusCard(layout != relod::DisplayLayout::KitchenDashboard, temp, humidity, state,
+                 network, measured, opened, lowBattery, red);
 }
 
 void renderDisplay(const String& stateText, const String& setupSsid = "") {
