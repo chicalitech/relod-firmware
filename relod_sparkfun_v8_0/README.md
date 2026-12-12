@@ -490,3 +490,45 @@ content skips refresh and deep-sleep/wake still refreshes changed content.
 With a bench fixture holding BUSY LOW, verify the bounded timeout and backoff;
 HIGH throughout a refresh should report `no_busy_seen`, not a proven good image.
 These are required physical checks; a successful compilation cannot prove them.
+
+## TRACA staging upload (8.4.0)
+
+`sparkfun_c6_jd79661_traca` uploads readings to TRACA staging
+(`https://traca-staging.tr1.dev`) instead of relod.fly.dev. Everything else on
+the device (lid gate, display, sleep, Wi-Fi setup) is unchanged.
+
+- **Upload:** `POST /api/device/observations` with `Authorization: Bearer
+  traca_device_…`, the whole queue (up to four samples) per request, following
+  TRACA's `ingestionSchema` (`contracts/observation.ts`): stable `sampleId`
+  (`<mac>-<session>-<sequence>`), UTC `measuredAt`, 64 zones in mm with unusable
+  zones as `null`, temperature/RH, battery voltage and charge, hardware profile
+  `relod-sparkfun-c6-v8`. Fields TRACA does not accept (acceleration, charger
+  pins, Wi-Fi and display diagnostics) are not sent.
+- **Receipts:** a sample leaves the queue only on an `accepted`/`duplicate`
+  receipt, or on `rejected`/`conflict` (logged with its code, since a retry can
+  never succeed). 401/403 keeps the queue and asks for reprovisioning.
+- **Time:** TLS and `measuredAt` need a valid clock; the capture time is frozen
+  in the sample once known so retries hash identically. Samples older than
+  TRACA's seven-day window are dropped.
+- **TLS:** verified against `certs/traca-roots.pem`, no redirects.
+- **Off in this build:** relod.fly.dev OTA (it would install a relod.app image)
+  and the display-settings check-in (TRACA has no endpoint yet). Flash over USB.
+
+TRACA counts a reading as usable only with at least 32 of 64 valid zones, while
+this firmware queues a sample at 8. Readings with fewer zones arrive but show
+no fill level in TRACA.
+
+### Provisioning the device token
+
+1. On TRACA staging, register the device with profile `relod-sparkfun-c6-v8`
+   and claim it. The claim shows the `traca_device_…` token once.
+2. Flash `sparkfun_c6_jd79661_traca` over USB.
+3. Run `python ../scripts/traca_provision.py COM3` (PlatformIO's Python has
+   pyserial), paste the token at the hidden prompt, then press RESET. For a
+   few seconds after a cold boot with USB attached, the firmware accepts
+   `traca-token <token>` or `traca-clear`, stores the token in NVS namespace
+   `traca`, and answers `TRACA_TOKEN_SAVED`. The token is never echoed or
+   compiled in.
+
+Serial lines `TRACA POST n samples: <status>` and `TRACA dropped <id>: <code>`
+show upload results.

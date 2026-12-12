@@ -86,3 +86,9 @@ Added in SparkFun firmware 8.3.0. Older devices omit them.
 - Website/UI should not require these fields until enough devices have updated.
 - Derived analytics should treat missing quality fields as `unknown`, not `bad`.
 - `http_status`, `post_ms`, and `retry_count` describe the previous completed POST because current response metadata is not available before sending.
+
+## TRACA builds (8.4.0)
+
+`*_traca` builds send TRACA's observation contract to
+`/api/device/observations` instead of this payload. See the TRACA section of
+`relod_sparkfun_v8_0/README.md`.
