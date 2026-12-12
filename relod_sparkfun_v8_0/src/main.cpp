@@ -107,6 +107,11 @@ uint32_t lightSleepMs = 0; // This wake's time in BUSY light sleep.
 constexpr uint32_t kLidWatchSliceMs = 2000;   // Longest light-sleep slice while watching.
 constexpr uint32_t kLidWatchSampleMs = 1500;  // Lid sampling after motion fires.
 bool lidWatchArmed = false;
+// This wake's lid-watch activity, printed on the next wake with the timing line.
+struct LidWatchStats { uint8_t motions, openings, closes; };
+LidWatchStats lidWatchStats{};
+RTC_DATA_ATTR LidWatchStats lastLidWatchStats{};
+bool gpioWakeEnabled = false;
 bool lidMotionDuringWake = false, lidOpenedDuringWake = false;
 void serviceLidWatch();
 
@@ -201,7 +206,8 @@ class BatteryDisplay : public DisplayPanel {
     // A line already high would wake at once: busy_wait services it first.
     if (lidWatchArmed && digitalRead(kMotionPin) == LOW) gpio_wakeup_enable(motion, GPIO_INTR_HIGH_LEVEL);
     const uint32_t before = millis();
-    bool slept = esp_sleep_enable_gpio_wakeup() == ESP_OK &&
+    gpioWakeEnabled = esp_sleep_enable_gpio_wakeup() == ESP_OK;
+    bool slept = gpioWakeEnabled &&
         esp_sleep_enable_timer_wakeup(uint64_t(maxMs) * 1000ULL) == ESP_OK &&
         esp_light_sleep_start() == ESP_OK;
     if (slept) lightSleepMs += millis() - before;
@@ -217,7 +223,9 @@ class BatteryDisplay : public DisplayPanel {
   static void disableGpioWake() {
     gpio_wakeup_disable(static_cast<gpio_num_t>(EPD_BUSY_PIN));
     gpio_wakeup_disable(static_cast<gpio_num_t>(kMotionPin));
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    // Disabling a source that is not enabled logs an IDF error, so track it.
+    if (gpioWakeEnabled) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    gpioWakeEnabled = false;
   }
 
  private:
@@ -1320,6 +1328,7 @@ bool lidMotionFired() {
 void serviceLidWatch() {
   if (!lidWatchArmed || !lidMotionFired()) return;
   lidMotionDuringWake = true;
+  if (lidWatchStats.motions < 255) ++lidWatchStats.motions;
   const bool hadOpened = retained.haveOpened;
   const uint64_t openedBefore = retained.lastOpenedMs;
   // Same rule as the wake-time lid check: a closed lid re-arms opening detection
@@ -1334,8 +1343,12 @@ void serviceLidWatch() {
   } while (millis() - started < kLidWatchSampleMs);
   if (retained.haveOpened && (!hadOpened || retained.lastOpenedMs != openedBefore)) {
     lidOpenedDuringWake = true;
+    if (lidWatchStats.openings < 255) ++lidWatchStats.openings;
   }
-  if (closed) retained.lidEvents.confirmClosed();
+  if (closed) {
+    retained.lidEvents.confirmClosed();
+    if (lidWatchStats.closes < 255) ++lidWatchStats.closes;
+  }
   Serial.printf("Lid watch: motion, opened=%s, closed=%s\n", lidOpenedDuringWake ? "yes" : "no",
       closed ? "yes" : "no");
   armMotionWake(1);
@@ -1427,6 +1440,7 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   lastRefreshMs = display.refreshMs;
   lastLightSleepMs = lightSleepMs;
   snprintf(lastRefreshWhy, sizeof(lastRefreshWhy), "%s", refreshWhy);
+  lastLidWatchStats = lidWatchStats;
   Serial.printf("Charger: %s, yellow=%lu mV, green=%lu mV, wake=%s\n",
       chargerStateText(charger.state), static_cast<unsigned long>(charger.yellowMv),
       static_cast<unsigned long>(charger.greenMv), yellowArmed || greenArmed ? "on" : "off");
@@ -1532,10 +1546,11 @@ void setup() {
                 acceleration.y, acceleration.z, horizontal ? "yes" : "no");
   Serial.printf("Lid event: wake=%d, opened=%s\n", esp_sleep_get_wakeup_cause(), lastOpenedText().c_str());
   // Printed here, not at boot: USB serial reconnects ~1.5 s after each wake.
-  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms, regions=%s\n",
+  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms, regions=%s, lid watch: motions=%u openings=%u closes=%u\n",
       static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(retained.lastAwakeMs),
       static_cast<unsigned long>(lastRefreshMs), static_cast<unsigned long>(lastLightSleepMs),
-      lastRefreshWhy[0] ? lastRefreshWhy : "none");
+      lastRefreshWhy[0] ? lastRefreshWhy : "none", lastLidWatchStats.motions,
+      lastLidWatchStats.openings, lastLidWatchStats.closes);
   Sample sample{};
   const bool measured = horizontal && takeDistanceSample(sample);
   readClimate();
