@@ -97,7 +97,18 @@ constexpr uint32_t kDisplayBusyTimeoutMs = 12000;
 // Previous wake's display timing, printed on the next wake: USB serial does not
 // survive light sleep, so the wake that measured it often cannot print it.
 RTC_DATA_ATTR uint32_t lastRefreshMs = 0, lastLightSleepMs = 0;
+RTC_DATA_ATTR char lastRefreshWhy[48] = "";
+char refreshWhy[48] = "none"; // This wake's last refresh: kind and changed regions.
 uint32_t lightSleepMs = 0; // This wake's time in BUSY light sleep.
+
+// Lid watch: after the lid check, the BMA400 motion interrupt stays armed for the
+// rest of the wake, so an opening during Wi-Fi or the ~40 s e-ink refresh is still
+// recorded. Defined with the lid code below.
+constexpr uint32_t kLidWatchSliceMs = 2000;   // Longest light-sleep slice while watching.
+constexpr uint32_t kLidWatchSampleMs = 1500;  // Lid sampling after motion fires.
+bool lidWatchArmed = false;
+bool lidMotionDuringWake = false, lidOpenedDuringWake = false;
+void serviceLidWatch();
 
 class BatteryDisplay : public DisplayPanel {
  public:
@@ -159,17 +170,24 @@ class BatteryDisplay : public DisplayPanel {
     const uint32_t started = millis();
     while (digitalRead(EPD_BUSY_PIN) == kDisplayBusyLevel) {
       if (refreshing) refreshBusySeen = true;
+      // Lid motion while the panel refreshes: record it, then keep waiting.
+      serviceLidWatch();
       const uint32_t elapsed = millis() - started;
       if (elapsed >= kDisplayBusyTimeoutMs) { timedOut = true; break; }
-      if (!sleepUntilNotBusy(kDisplayBusyTimeoutMs - elapsed)) delay(10);
+      // Sleep in short slices so a motion pulse missed by the GPIO wake is still
+      // caught by the next check (the BMA400 stays in normal mode after it fires).
+      const uint32_t remaining = kDisplayBusyTimeoutMs - elapsed;
+      const uint32_t slice = lidWatchArmed ? min(remaining, kLidWatchSliceMs) : remaining;
+      if (!sleepUntilNotBusy(slice)) delay(10);
     }
   }
 
  private:
   // The panel runs its own waveform for 22-40 s; the CPU only waits for BUSY to
   // clear. Light sleep (GPIO + timer wake) keeps pins and RAM, so the wait costs
-  // a fraction of the awake current. Skipped with the radio on (setup portal)
-  // and in debug builds, where USB serial must stay attached.
+  // a fraction of the awake current. The lid motion pin is a second wake source,
+  // so an opening during the refresh is still seen. Skipped with the radio on
+  // (setup portal) and in debug builds, where USB serial must stay attached.
   static bool sleepUntilNotBusy(uint32_t maxMs) {
 #if RELOD_DEBUG
     (void)maxMs;
@@ -177,18 +195,29 @@ class BatteryDisplay : public DisplayPanel {
 #else
     if (WiFi.getMode() != WIFI_OFF) return false;
     const auto pin = static_cast<gpio_num_t>(EPD_BUSY_PIN);
+    const auto motion = static_cast<gpio_num_t>(kMotionPin);
     const auto ready = kDisplayBusyLevel == LOW ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
     if (gpio_wakeup_enable(pin, ready) != ESP_OK) return false;
+    // A line already high would wake at once: busy_wait services it first.
+    if (lidWatchArmed && digitalRead(kMotionPin) == LOW) gpio_wakeup_enable(motion, GPIO_INTR_HIGH_LEVEL);
     const uint32_t before = millis();
     bool slept = esp_sleep_enable_gpio_wakeup() == ESP_OK &&
         esp_sleep_enable_timer_wakeup(uint64_t(maxMs) * 1000ULL) == ESP_OK &&
         esp_light_sleep_start() == ESP_OK;
     if (slept) lightSleepMs += millis() - before;
-    gpio_wakeup_disable(pin);
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    disableGpioWake();
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     return slept;
 #endif
+  }
+
+ public:
+  // Light-sleep GPIO wake must never carry into deep sleep (it showed up as a
+  // stray wake cause 7 right after sleep). Safe to call when nothing is armed.
+  static void disableGpioWake() {
+    gpio_wakeup_disable(static_cast<gpio_num_t>(EPD_BUSY_PIN));
+    gpio_wakeup_disable(static_cast<gpio_num_t>(kMotionPin));
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
   }
 
  private:
@@ -784,6 +813,30 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   if (headerHash != retained.displayHeaderHash) dirty = relod::unionBand(dirty, relod::kHeaderBand);
   if (tempHash != retained.displayTempHash) dirty = relod::unionBand(dirty, relod::kKitchenTempBand);
   if (infoHash != retained.displayInfoHash) dirty = relod::unionBand(dirty, relod::kInfoBand);
+  // Say which regions changed, and which info fields, so redraws can be traced.
+  static RTC_DATA_ATTR uint32_t lastInfoParts[6];
+  const uint32_t infoParts[6] = {hashText(climateText), hashText(network), hashText(measured),
+      hashText(opened), hashText(stateText), lowBattery ? 1u : 0u};
+  static const char* const kInfoPartNames[6] = {"climate", "network", "measured", "opened", "state", "battery-low"};
+  String why = coldBoot ? "coldboot " : "";
+  if (frameChanged) why += "frame ";
+  if (headerHash != retained.displayHeaderHash) why += "header ";
+  if (tempHash != retained.displayTempHash) why += "temp ";
+  if (infoHash != retained.displayInfoHash) {
+    why += "info(";
+    bool first = true;
+    for (int i = 0; i < 6; ++i) {
+      if (infoParts[i] == lastInfoParts[i]) continue;
+      if (!first) why += ",";
+      why += kInfoPartNames[i];
+      first = false;
+    }
+    why += ") ";
+  }
+  memcpy(lastInfoParts, infoParts, sizeof(infoParts));
+  why.trim();
+  if (why.isEmpty()) why = "none";
+  Serial.printf("Display regions changed: %s\n", why.c_str());
   if (!coldBoot && !frameChanged && dirty.empty()) {
     if (RELOD_DEBUG) Serial.println("E-ink refresh skipped: unchanged");
     retained.displayedCharger = charger.state;
@@ -791,6 +844,8 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   }
   const bool fullRefresh = relod::needsFullRefresh(coldBoot, portal, frameChanged,
       retained.displayPartialCount, RELOD_EPD_JD79661);
+  snprintf(refreshWhy, sizeof(refreshWhy), "%s%s", fullRefresh ? "full:" : "band:", why.c_str());
+  Serial.flush(); // Light sleep during the refresh can drop USB serial.
   if (!displayReady) {
     SPI.begin(19, -1, 4, 5);
     display.begin();
@@ -1239,6 +1294,63 @@ bool armMotionWake(int attempts) {
   return false;
 }
 
+// --- Lid watch: keep catching lid movement for the rest of the wake ---
+// Armed once the lid check is done. armMotionWake() leaves the BMA400 in low-power
+// mode with auto-wakeup, so a movement raises INT1 and switches it to normal mode.
+void startLidWatch() {
+  if (!accelerometerReady) return;
+  armMotionWake(1); // A lid still moving leaves INT1 high: serviceLidWatch() retries.
+  lidWatchArmed = true;
+}
+
+bool lidMotionFired() {
+  if (digitalRead(kMotionPin) == HIGH) return true;
+  // INT1 may be a short pulse; auto-wakeup leaves the BMA400 in normal mode, so
+  // check the mode too, at most every half second.
+  static uint32_t lastModeCheck = 0;
+  if (millis() - lastModeCheck < 500) return false;
+  lastModeCheck = millis();
+  uint8_t mode = 0;
+  return accelerometer.getMode(&mode) == BMA400_OK && mode == BMA400_MODE_NORMAL;
+}
+
+// Called while waiting (e-ink BUSY) and before deep sleep. On motion, sample the lid
+// for a moment so readAcceleration() records a closed-to-tilted opening, accept a
+// level lid as closed again, then re-arm for the next movement.
+void serviceLidWatch() {
+  if (!lidWatchArmed || !lidMotionFired()) return;
+  lidMotionDuringWake = true;
+  const bool hadOpened = retained.haveOpened;
+  const uint64_t openedBefore = retained.lastOpenedMs;
+  // Same rule as the wake-time lid check: a closed lid re-arms opening detection
+  // only after it has stayed level and still (LidGate), not on one flat sample.
+  relod::LidGate gate(kLidConfig);
+  bool closed = false;
+  const uint32_t started = millis();
+  do {
+    const bool ok = readAcceleration();
+    closed = gate.observe(acceleration, millis(), ok);
+    delay(50);
+  } while (millis() - started < kLidWatchSampleMs);
+  if (retained.haveOpened && (!hadOpened || retained.lastOpenedMs != openedBefore)) {
+    lidOpenedDuringWake = true;
+  }
+  if (closed) retained.lidEvents.confirmClosed();
+  Serial.printf("Lid watch: motion, opened=%s, closed=%s\n", lidOpenedDuringWake ? "yes" : "no",
+      closed ? "yes" : "no");
+  armMotionWake(1);
+}
+
+// Before deep sleep: an opening seen during this wake, or a lid still tilted after
+// motion, gets the short lid follow-up so the new state is measured and shown.
+bool lidNeedsFollowup() {
+  if (!lidWatchArmed) return false;
+  serviceLidWatch();
+  const bool tilted = readAcceleration() && !relod::horizontal(acceleration, kLidConfig);
+  if (lidOpenedDuringWake) persistOpenedTime();
+  return lidOpenedDuringWake || (lidMotionDuringWake && tilted);
+}
+
 // EXT1 supports a separate wake level for each pin: watch for the opposite level.
 // Ignore intermediate voltages, especially the measured 1.047 V green-on signal.
 bool armChargerPin(int pin, uint32_t mv) {
@@ -1256,7 +1368,9 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   const uint64_t deadline = deadlineMs ? deadlineMs : monotonicMs() + sleepMs;
   sleepImager();
   stopWiFi();
+  lidWatchArmed = false;
   const bool motionReady = armMotionWake(allowMotion ? 3 : 1);
+  BatteryDisplay::disableGpioWake(); // Only EXT1 and the timer may wake deep sleep.
   esp_sleep_disable_ext1_wakeup_io(0);
   bool motionArmed = false;
   if (allowMotion && motionReady) {
@@ -1312,6 +1426,7 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   retained.lastAwakeMs = millis();
   lastRefreshMs = display.refreshMs;
   lastLightSleepMs = lightSleepMs;
+  snprintf(lastRefreshWhy, sizeof(lastRefreshWhy), "%s", refreshWhy);
   Serial.printf("Charger: %s, yellow=%lu mV, green=%lu mV, wake=%s\n",
       chargerStateText(charger.state), static_cast<unsigned long>(charger.yellowMv),
       static_cast<unsigned long>(charger.greenMv), yellowArmed || greenArmed ? "on" : "off");
@@ -1417,9 +1532,10 @@ void setup() {
                 acceleration.y, acceleration.z, horizontal ? "yes" : "no");
   Serial.printf("Lid event: wake=%d, opened=%s\n", esp_sleep_get_wakeup_cause(), lastOpenedText().c_str());
   // Printed here, not at boot: USB serial reconnects ~1.5 s after each wake.
-  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms\n",
+  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms, regions=%s\n",
       static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(retained.lastAwakeMs),
-      static_cast<unsigned long>(lastRefreshMs), static_cast<unsigned long>(lastLightSleepMs));
+      static_cast<unsigned long>(lastRefreshMs), static_cast<unsigned long>(lastLightSleepMs),
+      lastRefreshWhy[0] ? lastRefreshWhy : "none");
   Sample sample{};
   const bool measured = horizontal && takeDistanceSample(sample);
   readClimate();
@@ -1444,6 +1560,8 @@ void setup() {
     ++retained.skipped;
     retained.pendingLid = true;
   }
+  // The lid check is done: watch for openings during Wi-Fi and the e-ink refresh.
+  startLidWatch();
   const String stateText = measured ? "Lid ready - measured" :
       (!accelerometerReady ? "Check lid sensor" :
        (horizontal ? "Range unavailable" : "Hold lid level and still"));
@@ -1499,6 +1617,12 @@ void setup() {
     Serial.flush();
     ESP.restart();
     return;
+  }
+  // A lid opened during this wake (after its lid check) gets the short follow-up,
+  // like an opening that woke the board.
+  if (lidNeedsFollowup()) {
+    if (lidOpenedDuringWake) retained.lidRetries = 0;
+    retained.pendingLid = true;
   }
   const uint64_t sleepMs = relod::nextSleepMs(monotonicMs(), retained.reportDueMs,
                                              retained.pendingLid, retained.lidRetries);
