@@ -646,17 +646,38 @@ String readingAge(bool valid, uint64_t capturedMs) {
 }
 
 // Local time of the latest valid distance sample, independent of lid opening.
+// Values last drawn on the screen. A reading replaces one only when it moves a full
+// step away, so sensor jitter does not force a 22-40 s e-ink refresh.
+RTC_DATA_ATTR float shownTemperature = NAN, shownHumidity = NAN;
+RTC_DATA_ATTR char shownTemperatureUnit = 0;
+
+float stableReading(float value, float& shown, float step, char unit, char& shownUnit) {
+  if (!std::isfinite(shown) || unit != shownUnit || std::fabs(value - shown) >= step) {
+    shown = std::round(value / step) * step;
+    shownUnit = unit;
+  }
+  return shown;
+}
+
 String lastMeasuredText() {
   if (!retained.haveLastGood) return "Not yet";
   // Without a clock, keep this text constant: an "Xm ago" age changes every minute
   // and would force a 22 s e-ink refresh on every wake.
   if (!validTime()) return "time unknown";
-  const time_t measured = time(nullptr) - (monotonicMs() - retained.lastGood.capturedMs) / 1000;
-  struct tm local;
+  // Day and part of day only: a new 3-hourly reading changes the screen (and costs
+  // a 22-40 s e-ink refresh) only when this wording changes.
+  const time_t now = time(nullptr);
+  const time_t measured = now - (monotonicMs() - retained.lastGood.capturedMs) / 1000;
+  struct tm local, today;
   localtime_r(&measured, &local);
-  char text[20];
-  strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &local);
-  return String(text);
+  localtime_r(&now, &today);
+  const char* part = local.tm_hour < 12 ? "morning" : (local.tm_hour < 18 ? "afternoon" : "evening");
+  const int days = (today.tm_year - local.tm_year) * 366 + (today.tm_yday - local.tm_yday);
+  if (days == 0) return String("today, ") + part;
+  if (days == 1) return String("yesterday, ") + part;
+  char text[12];
+  strftime(text, sizeof(text), "%b %d", &local);
+  return String(text) + ", " + part;
 }
 
 void displayText(String text, int16_t x, int16_t y, uint16_t maxWidth,
@@ -787,11 +808,14 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   }
   const auto& prefs = retained.displayPreferences;
   const auto& climateReading = retained.climate;
-  const String temp = climateReading.valid ?
-      String(relod::displayTemperature(climateReading.temperature, prefs.temperatureUnit), 1) : "--";
+  const String temp = climateReading.valid ? String(int(stableReading(
+      relod::displayTemperature(climateReading.temperature, prefs.temperatureUnit),
+      shownTemperature, 1.0f, prefs.temperatureUnit, shownTemperatureUnit))) : "--";
   const String name = prefs.name[0] ? String(prefs.name) : defaultDisplayName();
   const String coffee = prefs.coffee[0] ? String(prefs.coffee) : "Coffee not set";
-  const String humidity = climateReading.valid ? String(climateReading.humidity, 0) : "--";
+  char percent = '%';
+  const String humidity = climateReading.valid ?
+      String(int(stableReading(climateReading.humidity, shownHumidity, 5.0f, '%', percent))) : "--";
   const float soc = std::isfinite(batterySoc) ? batterySoc :
       (retained.haveLastGood ? retained.lastGood.soc : NAN);
   const int batteryFill = charger.state == relod::ChargerState::Full ? 19 :
