@@ -70,6 +70,16 @@ The payload must remain backward-compatible. Servers should accept missing optio
 | `bma400_wakeup_interrupt` | boolean | none | BMA400 wakeup interrupt bit. |
 | `bma400_activity_interrupt` | boolean | none | BMA400 generic activity interrupt bit. |
 
+## SparkFun v8 Display and Motion Health Fields
+
+Added in SparkFun firmware 8.3.0. Older devices omit them.
+
+| Field | Type | Units | Notes |
+| --- | --- | --- | --- |
+| `display_timeouts` | number | count | E-ink BUSY timeouts since the last cold boot (RTC-retained). |
+| `display_health` | string | enum | Last recorded e-ink outcome, such as `busy_cleared`, `no_busy_seen`, `busy_timeout`. |
+| `motion_arm_failures` | number | count | Consecutive sleeps where the BMA400 motion wake could not be armed; `0` when armed. |
+
 ## Compatibility Guidance
 
 - API/storage should persist fields opportunistically and ignore unknown fields.

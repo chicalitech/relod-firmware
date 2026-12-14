@@ -2,6 +2,7 @@
 #include "power_policy.h"
 #include "health.h"
 #include "ota_policy.h"
+#include "display_regions.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -40,6 +41,30 @@ static_assert(relod::chargerRetryMs(0) == 10000);
 static_assert(relod::chargerRetryMs(4) == 160000);
 static_assert(relod::chargerRetryMs(5) == 300000);
 static_assert(relod::chargerRetryMs(255) == 300000);
+static_assert(relod::displayBackoffMs(0) == 60000);
+static_assert(relod::displayBackoffMs(1) == 60000);
+static_assert(relod::displayBackoffMs(2) == 300000);
+static_assert(relod::displayBackoffMs(4) == 3600000);
+static_assert(relod::displayBackoffMs(255) == 7200000); // Never the former 24 h lockout.
+static_assert(relod::motionRearmMs(1) == 30000);
+static_assert(relod::motionRearmMs(3) == 120000);
+static_assert(relod::motionRearmMs(255) == 600000);
+static_assert(relod::kLidRetryMs * relod::kMaxLidRetries >= 90000); // Open-lid window kept.
+// Region updates: windows cover the band, snapped outward to 4 sources.
+static_assert(relod::nativeWindow(relod::kInfoBand).x0 == 0);
+static_assert(relod::nativeWindow(relod::kInfoBand).x1 == 47);   // 121-75 = 46 -> 47
+static_assert(relod::nativeWindow(relod::kHeaderBand).x0 == 96); // 121-25 = 96
+static_assert(relod::nativeWindow(relod::kHeaderBand).x1 == 123); // 121 -> 123
+static_assert(relod::nativeWindow({-5, 200}).x0 == 0 && relod::nativeWindow({-5, 200}).x1 == 123);
+static_assert(relod::unionBand({0, 25}, {75, 121}).top == 0 && relod::unionBand({0, 25}, {75, 121}).bottom == 121);
+static_assert(relod::unionBand({1, 0}, {75, 121}).top == 75); // Empty band is ignored.
+static_assert(relod::unionBand({1, 0}, {1, 0}).empty());
+static_assert(relod::needsFullRefresh(true, false, false, 0, true));   // Cold boot.
+static_assert(relod::needsFullRefresh(false, true, false, 0, true));   // Setup portal.
+static_assert(relod::needsFullRefresh(false, false, true, 0, true));   // Name/coffee/layout.
+static_assert(relod::needsFullRefresh(false, false, false, 9, true));  // Every 10th refresh.
+static_assert(relod::needsFullRefresh(false, false, false, 0, false)); // Mono panel path.
+static_assert(!relod::needsFullRefresh(false, false, false, 8, true));
 static_assert(relod::sleepUntilMs(50, 100) == 50);
 static_assert(relod::sleepUntilMs(100, 100) == 1);
 static_assert(relod::sleepUntilMs(101, 100) == 1); // No unsigned underflow after slow refresh.
@@ -110,13 +135,22 @@ int main() {
     assert(!gate.observe({ms * 0.0001f, 0, 1}, ms)); // Slow cumulative movement.
 
   uint8_t retries = 0;
-  for (int i = 0; i < 6; ++i) assert(relod::nextSleepMs(0, 10800000, true, retries) == 15000);
-  assert(retries == 6);
+  for (int i = 0; i < 12; ++i) assert(relod::nextSleepMs(0, 10800000, true, retries) == 8000);
+  assert(retries == 12);
   assert(relod::nextSleepMs(0, 10800000, true, retries) == 10800000);
   retries = 0;
   assert(relod::nextSleepMs(9000, 10000, true, retries) == 1000);
   assert(relod::nextSleepMs(0, 10000, false, retries) == 10000);
 
+  int64_t unixSeconds = 0;
+  assert(relod::parseHttpDate("Thu, 10 Dec 2026 06:40:21 GMT", unixSeconds));
+  assert(unixSeconds == 1796884821LL);
+  assert(relod::parseHttpDate("Thu, 29 Feb 2024 00:00:00 GMT", unixSeconds));
+  assert(unixSeconds == 1709164800LL);
+  assert(!relod::parseHttpDate("Thu, 10 Foo 2026 06:40:21 GMT", unixSeconds));
+  assert(!relod::parseHttpDate("garbage", unixSeconds));
+  assert(!relod::parseHttpDate(nullptr, unixSeconds));
+  assert(!relod::parseHttpDate("Thu, 01 Jan 1970 00:00:00 GMT", unixSeconds)); // Implausible.
   assert(relod::successfulHttp(200) && relod::successfulHttp(204));
   assert(!relod::successfulHttp(301) && !relod::successfulHttp(500));
   assert(relod::retryableHttp(-1) && relod::retryableHttp(408));

@@ -15,6 +15,9 @@ production XIAO sketch are unchanged. Open **this folder** with the VS Code
    check again after reading it. Reject inadequate frames rather than fabricating
    an all-zero measurement. At least 8 of 64 zones must have status 5 or 9, a
    detected target, and distance in the open interval (0, 3500) mm.
+   After a deep-sleep wake in which the sensor was left asleep with its firmware,
+   resume it (wake, confirm 8x8 at 15 Hz) instead of re-uploading the ~86 KB
+   firmware; any reset, mismatch or I2C error falls back to the full start.
 3. Stop and sleep the imager immediately, including partial failure paths.
    Read climate once per ordinary wake, independently of lid/range success; read
    battery once per ordinary wake as well. Do not quick-start the
@@ -25,20 +28,35 @@ production XIAO sketch are unchanged. Open **this folder** with the VS Code
    an empty queue. Require a reported SOC of at least 30%, voltage at least
    3.65 V, a strictly newer numeric version, HTTPS download URL, matching board,
    and a valid matching SHA-256. Missing battery data or metadata skips OTA.
-6. Shut down Wi-Fi before the final display refresh. Refresh once on ordinary
-   wakes, skip unchanged display content, then call `display(true)` to send the
-   e-ink controller into sleep. A bounded BUSY handler suppresses display work
-   for 24 hours after a timeout. Reset/power cycling clears that suppression.
+6. On wakes that will use Wi-Fi (other than cold boot), refresh the screen with the
+   new reading first, keeping the last known network line, so the user does not wait
+   for the upload. Shut down Wi-Fi before the final refresh, which is skipped when
+   nothing changed. Call `display(true)` to send the e-ink controller into sleep.
+   The bottom of every layout is a framed two-tile card (Opened | Measured) that fills
+   the info refresh band, so a band refresh reads as that card updating.
+   On the quad-color JD79661 panel, small changes refresh only the changed band
+   (header icons, kitchen temperatures, or the info lines) through the controller's
+   partial window (PTL, 0x83); the rest of the screen stays still. A window takes
+   as long as a full refresh (~22-40 s on RELOD-6514), so this is about not
+   flashing the whole screen, not speed. Name, coffee, layout or setup-portal
+   changes, cold boots, a prior timeout and every 10th refresh use a full refresh.
+   While BUSY is asserted and the radio is off, the CPU light-sleeps until BUSY
+   clears (not in debug builds). A bounded BUSY handler backs off display work after a timeout: 1 min, 5 min,
+   15 min, 1 h, then 2 h, reset by any successful refresh. Reset/power cycling
+   also clears it.
 7. Put the BMA400 into low-power mode and arm motion wake only if its interrupt
-   line is inactive. A timer always remains as a fallback.
+   line is inactive, retrying up to three times about 0.6 s apart. If it still
+   cannot be armed, wake early (30 s, backing off to 10 min) to try again instead
+   of waiting for the next report. A timer always remains as a fallback.
 
 The three-hour scheduled-report interval remains. A failed lid/range check gets
-up to six follow-ups, 15 seconds apart, with motion wake disabled (charger wake remains available). This avoids both a long awake
+up to twelve follow-ups, 8 seconds apart, with motion wake disabled (charger wake remains available). This avoids both a long awake
 wait and repeated GPIO wake storms. If the lid stays open beyond that window,
-the next opportunity is a later motion wake or the next scheduled report. A
-persistently asserted/faulty interrupt leaves timer wake as the recovery path;
-there is no promise of immediate closure detection in that fault condition.
-Qualification attempts impose a 30-second GPIO-wake cooldown; successful samples extend it from completion. Motion reports
+the next opportunity is a later motion wake or the next scheduled report. Each
+new motion wake starts a fresh set of follow-ups. A persistently asserted/faulty
+interrupt leaves the backed-off re-arm timer as the recovery path; there is no
+promise of immediate closure detection in that fault condition.
+Qualification attempts impose a 10-second GPIO-wake cooldown; successful samples extend it from completion. Motion reports
 do not push the regular three-hour deadline farther into the future.
 
 Tilted/moving/missing-sensor ordinary wakes do not initialize Wi-Fi or start
@@ -94,8 +112,10 @@ the wake's attempts. Failed uploads remain queued; invalid old entries eventuall
 age out through the documented overflow policy rather than an infinite flush.
 
 Time is kept through deep sleep using RTC-backed system time. NTP is attempted
-daily after a successful sync, with a maximum 1.2-second foreground wait. Failed
-time sync is eligible again after six hours. The independent RTC counter drives
+daily after a successful sync, with a maximum 5-second foreground wait. Failed
+time sync is eligible again on a network wake 15 minutes later. When the clock is
+still unset, a successful measurement POST sets it from the server's HTTP `Date`
+header (one-second precision). The independent RTC counter drives
 scheduling and sample ages, so NTP clock corrections do not change those timers.
 The opened timestamp records an observed tilted GPIO wake, not every reset or
 timer wake. It is an approximate observed opening event; it is not a lid switch.
@@ -216,7 +236,7 @@ the image. Confirm skipped checks preserve the last result on a later wake.
    disabled or no matching v8 board metadata; verify serial messages and readings.
 2. Calibrate closed orientation. Test tilt, upside-down, slow movement, missing
    BMA400, missing VL53L5CX, movement during ranging, and a lid left open longer
-   than the 90-second follow-up window. Check the 30-second movement cooldown.
+   than the ~96-second follow-up window. Check the 10-second movement cooldown.
 3. Turn the router off and simulate server timeouts/4xx/5xx/429. Verify bounded
    attempts, no routine setup AP, queue overflow counters, and correct capture
    timestamps/IDs on reconnect. Verify backend dedup and stale-data handling.
@@ -319,8 +339,9 @@ work are reflected when that work reaches its next display update.
 
 Transitions during a refresh get a short follow-up. Ambiguous inputs, failed
 wake arming, or repeated rapid wakes use bounded retries, backing off from
-10 seconds to at most five minutes; unchanged content does not refresh the
-panel. Charger wakes remain available during lid-retry sleeps, even when
+10 seconds to at most five minutes. A charger reading that stays unclassified
+stops these retries after six wakes (about 10 minutes) until a classified reading
+returns; unchanged content does not refresh the panel. Charger wakes remain available during lid-retry sleeps, even when
 motion wakes are temporarily disabled. Display-fault backoff still applies.
 The existing LED-voltage POST fields and schema are unchanged.
 
@@ -345,7 +366,8 @@ The screen labels these separate events explicitly:
 - `Last measured: YYYY-MM-DD HH:MM` is the latest valid distance sample in the
   configured local timezone, not the server upload time. An unsuccessful
   lid/range check keeps the previous sample time. Before a valid sample it says
-  `Not yet`; before clock synchronization it shows the sample age with `no clock`.
+  `Not yet`; before clock synchronization it shows `time unknown`, which stays constant so a
+missing clock does not force a refresh on every wake.
 - `Lid opened: YYYY-MM-DD HH:MM` is the last recorded opening event. Its saved
   value can survive flashing and need not match the measurement date.
 
@@ -360,7 +382,7 @@ A confirmed stable, closed orientation arms opening detection. The first valid
 observed tilt records one opening immediately, before range qualification ends.
 Returning to a stable closed position arms the next event. Timer follow-ups and
 range failures do not suppress this tracking, and a motion wake during the
-30-second reporting cooldown takes one acceleration reading to retain an opening.
+10-second reporting cooldown takes one acceleration reading to retain an opening.
 Opening-event tracking adds no wakeups, Wi-Fi connections, or changes to the report schedule.
 With a valid clock, opening time is persisted even when Wi-Fi is skipped.
 

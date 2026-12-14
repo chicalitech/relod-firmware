@@ -33,6 +33,7 @@
 #include <time.h>
 #include <type_traits>
 #include "display_preferences.h"
+#include "display_regions.h"
 #include "health.h"
 #include "power_policy.h"
 #include "release_identity.h"
@@ -52,7 +53,7 @@ constexpr char kTimeZone[] = "PST8PDT,M3.2.0,M11.1.0";
 constexpr uint64_t kDayMs = 24ULL * 60 * 60 * 1000;
 constexpr uint32_t kNetworkBudgetMs = 30000;
 constexpr uint32_t kGateWaitMs = 2000;
-constexpr uint32_t kRtcMagic = 0x524C0806;
+constexpr uint32_t kRtcMagic = 0x524C0808;
 constexpr uint8_t kMinValidZones = 8;
 constexpr int kMotionPin = 3;
 constexpr int kChargerYellowPin = 2;
@@ -84,14 +85,36 @@ constexpr relod::LidConfig kLidConfig{
 #if RELOD_EPD_JD79661
 using DisplayPanel = ThinkInk_213_Quadcolor_AJHE5;
 constexpr int kDisplayBusyLevel = LOW;
-// The quad-color panel's nominal refresh delay is 13 s. Allow margin while
-// retaining the existing stuck-panel backoff and bounded wake time.
-constexpr uint32_t kDisplayBusyTimeoutMs = 30000;
+// The quad-color panel's nominal refresh delay is 13 s, but RELOD-6514 measured
+// 22 s to 40 s on one evening (slower when cold). Allow 60 s so a slow but
+// working refresh is not treated as a stuck panel.
+constexpr uint32_t kDisplayBusyTimeoutMs = 60000;
 #else
 using DisplayPanel = ThinkInk_213_Grayscale4_MFGN;
 constexpr int kDisplayBusyLevel = HIGH;
 constexpr uint32_t kDisplayBusyTimeoutMs = 12000;
 #endif
+// Previous wake's display timing, printed on the next wake: USB serial does not
+// survive light sleep, so the wake that measured it often cannot print it.
+RTC_DATA_ATTR uint32_t lastRefreshMs = 0, lastLightSleepMs = 0;
+RTC_DATA_ATTR char lastRefreshWhy[48] = "";
+char refreshWhy[48] = "none"; // This wake's last refresh: kind and changed regions.
+uint32_t lightSleepMs = 0; // This wake's time in BUSY light sleep.
+
+// Lid watch: after the lid check, the BMA400 motion interrupt stays armed for the
+// rest of the wake, so an opening during Wi-Fi or the ~40 s e-ink refresh is still
+// recorded. Defined with the lid code below.
+constexpr uint32_t kLidWatchSliceMs = 2000;   // Longest light-sleep slice while watching.
+constexpr uint32_t kLidWatchSampleMs = 5000;  // Longest lid sampling after motion fires.
+bool lidWatchArmed = false;
+// This wake's lid-watch activity, printed on the next wake with the timing line.
+struct LidWatchStats { uint8_t motions, openings, closes; };
+LidWatchStats lidWatchStats{};
+RTC_DATA_ATTR LidWatchStats lastLidWatchStats{};
+bool gpioWakeEnabled = false;
+bool lidMotionDuringWake = false, lidOpenedDuringWake = false;
+void serviceLidWatch();
+
 class BatteryDisplay : public DisplayPanel {
  public:
 #if RELOD_EPD_JD79661
@@ -111,6 +134,32 @@ class BatteryDisplay : public DisplayPanel {
   bool timedOut = false;
   bool refreshBusySeen = false;
   uint32_t refreshMs = 0;
+#if RELOD_EPD_JD79661
+  // Refresh only a full-width band of the screen from the already-drawn buffer, using
+  // the controller's partial window (PTL, 0x83). It takes as long as a full refresh,
+  // but the rest of the screen stays still. powerUp() hardware-resets the controller,
+  // so the next full refresh starts with the partial window off again.
+  void displayBand(relod::ScreenBand band) {
+    const auto window = relod::nativeWindow(band);
+    powerUp();
+    const uint8_t ptl[] = {
+        uint8_t(window.x0 >> 8), uint8_t(window.x0), uint8_t(window.x1 >> 8), uint8_t(window.x1),
+        uint8_t(window.y0 >> 8), uint8_t(window.y0), uint8_t(window.y1 >> 8), uint8_t(window.y1),
+        0x01};  // PMODE = 1: partial window on
+    EPD_command(0x83, ptl, sizeof ptl);
+    EPD_command(0x10, false);  // Data start: window contents only.
+    dcHigh();
+    constexpr int16_t kRowBytes = 32;  // 128 native sources, 2 bits per pixel.
+    for (int16_t y = window.y0; y <= window.y1; ++y) {
+      for (int16_t b = window.x0 >> 2; b <= (window.x1 >> 2); ++b) {
+        SPItransfer(buffer1[b + y * kRowBytes]);
+      }
+    }
+    csHigh();
+    update();
+    powerDown();
+  }
+#endif
  protected:
   void update() override {
     refreshBusySeen = false;
@@ -126,9 +175,57 @@ class BatteryDisplay : public DisplayPanel {
     const uint32_t started = millis();
     while (digitalRead(EPD_BUSY_PIN) == kDisplayBusyLevel) {
       if (refreshing) refreshBusySeen = true;
-      if (millis() - started >= kDisplayBusyTimeoutMs) { timedOut = true; break; }
-      delay(10);
+      // Lid motion while the panel refreshes: record it, then keep waiting.
+      serviceLidWatch();
+      const uint32_t elapsed = millis() - started;
+      if (elapsed >= kDisplayBusyTimeoutMs) { timedOut = true; break; }
+      // Sleep in short slices so a motion pulse missed by the GPIO wake is still
+      // caught by the next check (the BMA400 stays in normal mode after it fires).
+      const uint32_t remaining = kDisplayBusyTimeoutMs - elapsed;
+      const uint32_t slice = lidWatchArmed ? min(remaining, kLidWatchSliceMs) : remaining;
+      if (!sleepUntilNotBusy(slice)) delay(10);
     }
+  }
+
+ private:
+  // The panel runs its own waveform for 22-40 s; the CPU only waits for BUSY to
+  // clear. Light sleep (GPIO + timer wake) keeps pins and RAM, so the wait costs
+  // a fraction of the awake current. The lid motion pin is a second wake source,
+  // so an opening during the refresh is still seen. Skipped with the radio on
+  // (setup portal) and in debug builds, where USB serial must stay attached.
+  static bool sleepUntilNotBusy(uint32_t maxMs) {
+#if RELOD_DEBUG
+    (void)maxMs;
+    return false;
+#else
+    if (WiFi.getMode() != WIFI_OFF) return false;
+    const auto pin = static_cast<gpio_num_t>(EPD_BUSY_PIN);
+    const auto motion = static_cast<gpio_num_t>(kMotionPin);
+    const auto ready = kDisplayBusyLevel == LOW ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
+    if (gpio_wakeup_enable(pin, ready) != ESP_OK) return false;
+    // A line already high would wake at once: busy_wait services it first.
+    if (lidWatchArmed && digitalRead(kMotionPin) == LOW) gpio_wakeup_enable(motion, GPIO_INTR_HIGH_LEVEL);
+    const uint32_t before = millis();
+    gpioWakeEnabled = esp_sleep_enable_gpio_wakeup() == ESP_OK;
+    bool slept = gpioWakeEnabled &&
+        esp_sleep_enable_timer_wakeup(uint64_t(maxMs) * 1000ULL) == ESP_OK &&
+        esp_light_sleep_start() == ESP_OK;
+    if (slept) lightSleepMs += millis() - before;
+    disableGpioWake();
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    return slept;
+#endif
+  }
+
+ public:
+  // Light-sleep GPIO wake must never carry into deep sleep (it showed up as a
+  // stray wake cause 7 right after sleep). Safe to call when nothing is armed.
+  static void disableGpioWake() {
+    gpio_wakeup_disable(static_cast<gpio_num_t>(EPD_BUSY_PIN));
+    gpio_wakeup_disable(static_cast<gpio_num_t>(kMotionPin));
+    // Disabling a source that is not enabled logs an IDF error, so track it.
+    if (gpioWakeEnabled) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    gpioWakeEnabled = false;
   }
 
  private:
@@ -152,7 +249,7 @@ struct Retained {
   uint32_t magic, session, sequence;
   uint64_t reportDueMs, otaDueMs, timeSyncDueMs, nextMotionMs;
   uint64_t lastOpenedMs;
-  uint32_t skipped, displayHash;
+  uint32_t skipped;
   uint64_t displayRetryMs;
   int lastHttpStatus;
   uint32_t lastPostMs, lastAwakeMs;
@@ -171,10 +268,19 @@ struct Retained {
   relod::HealthSnapshot health;
   relod::DisplayPreferences displayPreferences;
   uint32_t displayedPreferencesRevision;
+  uint32_t displayTimeouts; // BUSY timeouts since the last cold boot, for the server.
+  // Per-region content hashes of what the panel shows, for region updates.
+  uint32_t displayFrameHash, displayHeaderHash, displayTempHash, displayInfoHash;
+  uint8_t displayPartialCount; // Window refreshes since the last full refresh.
+  uint8_t displayFailures, motionArmFailures; // Consecutive failures, for backoff.
 };
 static_assert(sizeof(Retained) < 3000, "Keep the RTC queue small");
 static_assert(std::is_trivial<Retained>::value, "RTC state must not reinitialize on wake");
 RTC_DATA_ATTR Retained retained{};
+// True only while the distance sensor holds its firmware in sleep mode. Deep
+// sleep keeps the sensor powered, so the next wake can resume it instead of
+// re-uploading ~86 KB over I2C. Any reset or power loss reinitializes it to false.
+RTC_DATA_ATTR bool tofFirmwareResident = false;
 
 // --- Per-wake objects and scratch data (recreated after every deep-sleep wake) ---
 SparkFun_VL53L5CX imager;
@@ -185,6 +291,7 @@ Adafruit_Si7021 climate;
 BatteryDisplay display;
 bool accelerometerPresent = false;
 bool accelerometerReady = false, imagerAttempted = false, imagerRunning = false;
+bool imagerLoaded = false; // Sensor firmware is known to be running this wake.
 bool batteryReady = false, displayReady = false;
 bool coldBoot = true;
 bool connectedForDisplay = false;
@@ -283,15 +390,78 @@ void sleepImager() {
   if (!slept) {
     Serial.println("Warning: distance sensor did not acknowledge sleep; inspect sleep current.");
   }
+  tofFirmwareResident = imagerLoaded && slept;
   imagerRunning = false;
   imagerAttempted = false;
+  imagerLoaded = false;
+}
+
+constexpr uint8_t kImagerResolution = 64;
+constexpr uint8_t kImagerFrequencyHz = 15;
+
+void releaseImagerObjects() {
+  delete imager.Dev;
+  delete imager.VL53L5CX_i2c;
+  imager.Dev = nullptr;
+  imager.VL53L5CX_i2c = nullptr;
+}
+
+// Full start: SparkFun begin() reboots the sensor and uploads its firmware.
+bool beginImager() {
+  releaseImagerObjects(); // begin() allocates fresh objects on every call.
+  imagerLoaded = imager.begin(0x29, Wire);
+  return imagerLoaded;
+}
+
+// The vendored ULD wake poll never times out. Only wake a sensor that still
+// reports our sleep command (register 0x09 == 0x02), and bound the wait.
+bool wakeSleepingImager() {
+  VL53L5CX_Platform* platform = &imager.Dev->platform;
+  uint8_t value = 0;
+  bool awake = false;
+  if (WrByte(platform, 0x7FFF, 0x00) == 0 && RdByte(platform, 0x0009, &value) == 0 &&
+      value == 0x02 && WrByte(platform, 0x0009, 0x04) == 0) {
+    for (int attempt = 0; attempt < 50 && !awake; ++attempt) {
+      awake = RdByte(platform, 0x0006, &value) == 0 && (value & 0x01);
+      if (!awake) delay(10);
+    }
+  }
+  WrByte(platform, 0x7FFF, 0x02);
+  return awake;
+}
+
+// Warm start: the sensor slept with firmware and configuration retained, so wake
+// it and confirm the configuration instead of rebooting it. Any mismatch or I2C
+// error returns false and the caller falls back to the full start.
+bool resumeImager() {
+  if (!tofFirmwareResident) return false;
+  tofFirmwareResident = false; // Re-armed only by a successful sleepImager().
+  releaseImagerObjects();
+  imager.VL53L5CX_i2c = new SparkFun_VL53L5CX_IO();
+  imager.Dev = new VL53L5CX_Configuration();
+  imager.Dev->platform.VL53L5CX_i2c = imager.VL53L5CX_i2c;
+  if (!imager.VL53L5CX_i2c->begin(0x29, Wire)) return false;
+  if (!wakeSleepingImager()) return false;
+  uint8_t resolution = 0, frequency = 0;
+  if (vl53l5cx_get_resolution(imager.Dev, &resolution) != 0 || resolution != kImagerResolution) return false;
+  if (vl53l5cx_get_ranging_frequency_hz(imager.Dev, &frequency) != 0 || frequency != kImagerFrequencyHz) return false;
+  imagerLoaded = true;
+  return true;
 }
 
 Health configureImager() {
   imagerAttempted = true;
-  if (!imager.begin(0x29, Wire)) return Health::InitFailed;
+  const uint32_t started = millis();
+  if (resumeImager()) {
+    Serial.printf("Distance sensor resumed in %lu ms.\n", static_cast<unsigned long>(millis() - started));
+    return Health::Ok;
+  }
+  if (!beginImager()) return Health::InitFailed;
   if (!imager.setPowerMode(SF_VL53L5CX_POWER_MODE::WAKEUP)) return Health::WakeFailed;
-  if (!imager.setResolution(64) || !imager.setRangingFrequency(15)) return Health::ConfigFailed;
+  if (!imager.setResolution(kImagerResolution) || !imager.setRangingFrequency(kImagerFrequencyHz)) {
+    return Health::ConfigFailed;
+  }
+  Serial.printf("Distance sensor started in %lu ms.\n", static_cast<unsigned long>(millis() - started));
   return Health::Ok;
 }
 
@@ -476,15 +646,38 @@ String readingAge(bool valid, uint64_t capturedMs) {
 }
 
 // Local time of the latest valid distance sample, independent of lid opening.
+// Values last drawn on the screen. A reading replaces one only when it moves a full
+// step away, so sensor jitter does not force a 22-40 s e-ink refresh.
+RTC_DATA_ATTR float shownTemperature = NAN, shownHumidity = NAN;
+RTC_DATA_ATTR char shownTemperatureUnit = 0;
+
+float stableReading(float value, float& shown, float step, char unit, char& shownUnit) {
+  if (!std::isfinite(shown) || unit != shownUnit || std::fabs(value - shown) >= step) {
+    shown = std::round(value / step) * step;
+    shownUnit = unit;
+  }
+  return shown;
+}
+
 String lastMeasuredText() {
   if (!retained.haveLastGood) return "Not yet";
-  if (!validTime()) return readingAge(true, retained.lastGood.capturedMs) + " ago (no clock)";
-  const time_t measured = time(nullptr) - (monotonicMs() - retained.lastGood.capturedMs) / 1000;
-  struct tm local;
+  // Without a clock, keep this text constant: an "Xm ago" age changes every minute
+  // and would force a 22 s e-ink refresh on every wake.
+  if (!validTime()) return "time unknown";
+  // Day and part of day only: a new 3-hourly reading changes the screen (and costs
+  // a 22-40 s e-ink refresh) only when this wording changes.
+  const time_t now = time(nullptr);
+  const time_t measured = now - (monotonicMs() - retained.lastGood.capturedMs) / 1000;
+  struct tm local, today;
   localtime_r(&measured, &local);
-  char text[20];
-  strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &local);
-  return String(text);
+  localtime_r(&now, &today);
+  const char* part = local.tm_hour < 12 ? "morning" : (local.tm_hour < 18 ? "afternoon" : "evening");
+  const int days = (today.tm_year - local.tm_year) * 366 + (today.tm_yday - local.tm_yday);
+  if (days == 0) return String("today, ") + part;
+  if (days == 1) return String("yesterday, ") + part;
+  char text[12];
+  strftime(text, sizeof(text), "%b %d", &local);
+  return String(text) + ", " + part;
 }
 
 void displayText(String text, int16_t x, int16_t y, uint16_t maxWidth,
@@ -560,6 +753,73 @@ void displayCoffeeTitle(const String& text, int16_t x, int16_t baseline, uint16_
   displayText(text, x, baseline, width, font);
 }
 
+// Split "first, rest" into two lines; text without ", " stays on the first line.
+void splitPair(const String& text, String& first, String& rest) {
+  const int comma = text.indexOf(", ");
+  first = comma < 0 ? text : text.substring(0, comma);
+  rest = comma < 0 ? String() : text.substring(comma + 2);
+  if (first.length()) first.setCharAt(0, toupper(first[0]));
+}
+
+// Opened text is "YYYY-MM-DD HH:MM" (or a fallback word): big time, small day.
+void splitOpened(const String& text, String& clock, String& day) {
+  if (text.length() == 16 && text[4] == '-' && text[13] == ':') {
+    clock = text.substring(11);
+    const time_t now = time(nullptr);
+    struct tm today;
+    localtime_r(&now, &today);
+    char todayText[11], yesterdayText[11];
+    strftime(todayText, sizeof(todayText), "%Y-%m-%d", &today);
+    const time_t earlier = now - 86400;
+    struct tm yesterday;
+    localtime_r(&earlier, &yesterday);
+    strftime(yesterdayText, sizeof(yesterdayText), "%Y-%m-%d", &yesterday);
+    const String date = text.substring(0, 10);
+    day = date == todayText ? "today" : (date == yesterdayText ? "yesterday" : date);
+  } else {
+    clock = text;
+    day = "";
+  }
+}
+
+// Bottom card: two framed tiles (Opened | Measured) that exactly fill the info
+// refresh band, so a band refresh reads as one widget updating rather than a glitch.
+void drawStatusCard(bool showClimate, const String& temp, const String& humidity,
+                    const String& state, const String& network, const String& measured,
+                    const String& opened, bool lowBattery, uint16_t alertColor) {
+  constexpr int16_t top = 76, bottom = 121, divider = 125;
+  display.drawRect(3, top, 244, bottom - top + 1, EPD_BLACK);
+  display.drawLine(divider, top + 3, divider, bottom - 3, EPD_BLACK);
+  String openedClock, openedDay, measuredDay, measuredPart;
+  splitOpened(opened, openedClock, openedDay);
+  splitPair(measured, measuredDay, measuredPart);
+  display.setTextColor(alertColor);
+  displayText("OPENED", 8, top + 3, 112, nullptr);
+  displayText("MEASURED", divider + 5, top + 3, 112, nullptr);
+  display.setTextColor(EPD_BLACK);
+  displayText(openedClock, 8, top + 25, 112, &FreeSansBold9pt7b);
+  displayText(measuredDay, divider + 5, top + 25, 112, &FreeSansBold9pt7b);
+  displayText(openedDay, 8, top + 28, 112, nullptr);
+  displayText(measuredPart, divider + 5, top + 28, 112, nullptr);
+  // Bottom line, left: what needs attention (battery first, then a lid/range problem).
+  const bool normalState = state == "Lid ready - measured";
+  if (lowBattery || !normalState) {
+    display.setTextColor(lowBattery ? alertColor : EPD_BLACK);
+    displayText(lowBattery ? "LOW BATTERY" : state, 8, top + 37, 112, nullptr);
+    display.setTextColor(EPD_BLACK);
+  }
+  // Bottom line, right: climate (unless the kitchen layout already shows it) and Wi-Fi.
+  String shortTemp = temp;
+  shortTemp.replace("Temp ", "");
+  String shortHumidity = humidity;
+  shortHumidity.replace("RH ", "");
+  String shortNetwork = network == "Wi-Fi sleeping" ? String() :
+      (network == "Wi-Fi connected" ? String("Wi-Fi") : network);
+  String line = showClimate ? shortTemp + " " + shortHumidity : String();
+  if (shortNetwork.length()) line += (line.length() ? "  " : "") + shortNetwork;
+  displayText(line, divider + 5, top + 37, 112, nullptr);
+}
+
 void drawDisplayContent(relod::DisplayLayout layout, const String& coffee, const String& temp,
                         const String& humidity, const String& state, const String& network,
                         const String& measured, const String& opened, bool lowBattery) {
@@ -586,18 +846,8 @@ void drawDisplayContent(relod::DisplayLayout layout, const String& coffee, const
       displayCoffeeTitle(coffee, 11, 52, 229);
       break;
   }
-  if (layout != relod::DisplayLayout::KitchenDashboard) {
-    displayText(temp + "  /  " + humidity, 6, 75, 164, nullptr);
-  }
-  if (lowBattery) {
-    display.setTextColor(red);
-    displayText("LOW BATTERY", 174, 75, 72, nullptr);
-    display.setTextColor(EPD_BLACK);
-  }
-  displayText(network, 6, 85, 238, nullptr);
-  displayText("Measured: " + measured, 6, 95, 238, nullptr);
-  displayText("Opened: " + opened, 6, 105, 238, nullptr);
-  displayText(state, 6, 115, 238, nullptr);
+  drawStatusCard(layout != relod::DisplayLayout::KitchenDashboard, temp, humidity, state,
+                 network, measured, opened, lowBattery, red);
 }
 
 void renderDisplay(const String& stateText, const String& setupSsid = "") {
@@ -615,11 +865,14 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   }
   const auto& prefs = retained.displayPreferences;
   const auto& climateReading = retained.climate;
-  const String temp = climateReading.valid ?
-      String(relod::displayTemperature(climateReading.temperature, prefs.temperatureUnit), 1) : "--";
+  const String temp = climateReading.valid ? String(int(stableReading(
+      relod::displayTemperature(climateReading.temperature, prefs.temperatureUnit),
+      shownTemperature, 1.0f, prefs.temperatureUnit, shownTemperatureUnit))) : "--";
   const String name = prefs.name[0] ? String(prefs.name) : defaultDisplayName();
   const String coffee = prefs.coffee[0] ? String(prefs.coffee) : "Coffee not set";
-  const String humidity = climateReading.valid ? String(climateReading.humidity, 0) : "--";
+  char percent = '%';
+  const String humidity = climateReading.valid ?
+      String(int(stableReading(climateReading.humidity, shownHumidity, 5.0f, '%', percent))) : "--";
   const float soc = std::isfinite(batterySoc) ? batterySoc :
       (retained.haveLastGood ? retained.lastGood.soc : NAN);
   const int batteryFill = charger.state == relod::ChargerState::Full ? 19 :
@@ -633,16 +886,55 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
   const String measured = lastMeasuredText();
   const bool lowBattery = std::isfinite(soc) && soc <= 20 && !charging &&
       charger.state != relod::ChargerState::Full;
-  const uint32_t hash = hashText(String(prefs.revision) + "|" + name + "|" + coffee + "|" +
-      stateText + "|" + network + "|" + temp + prefs.temperatureUnit + "|" + humidity +
-      "|" + String(batteryFill) + "|" + opened + "|" + measured +
-      (wifiAvailable ? "wifi-on" : "wifi-off") + (charging ? "charging" : "not-charging") +
-      (lowBattery ? "low" : "normal"));
-  if (!coldBoot && retained.displayHash == hash) {
+  // Hash each screen region separately so only changed regions are refreshed. The
+  // frame (name, coffee, layout, setup portal) needs a full refresh when it changes.
+  const bool kitchen = prefs.layout == relod::DisplayLayout::KitchenDashboard;
+  const String climateText = temp + prefs.temperatureUnit + "|" + humidity;
+  const uint32_t frameHash = hashText((portal ? "portal|" + setupSsid : String("screen")) + "|" +
+      String(prefs.revision) + "|" + name + "|" + coffee + "|" + String(static_cast<int>(prefs.layout)));
+  const uint32_t headerHash = hashText(String(batteryFill) + (wifiAvailable ? "|wifi-on" : "|wifi-off") +
+      (charging ? "|charging" : "|not-charging"));
+  const uint32_t tempHash = hashText(kitchen ? climateText : String("-"));
+  const uint32_t infoHash = hashText((kitchen ? String("-") : climateText) + "|" + network + "|" +
+      measured + "|" + opened + "|" + stateText + (lowBattery ? "|low" : "|normal"));
+  const bool frameChanged = frameHash != retained.displayFrameHash;
+  relod::ScreenBand dirty{1, 0};
+  if (headerHash != retained.displayHeaderHash) dirty = relod::unionBand(dirty, relod::kHeaderBand);
+  if (tempHash != retained.displayTempHash) dirty = relod::unionBand(dirty, relod::kKitchenTempBand);
+  if (infoHash != retained.displayInfoHash) dirty = relod::unionBand(dirty, relod::kInfoBand);
+  // Say which regions changed, and which info fields, so redraws can be traced.
+  static RTC_DATA_ATTR uint32_t lastInfoParts[6];
+  const uint32_t infoParts[6] = {hashText(climateText), hashText(network), hashText(measured),
+      hashText(opened), hashText(stateText), lowBattery ? 1u : 0u};
+  static const char* const kInfoPartNames[6] = {"climate", "network", "measured", "opened", "state", "battery-low"};
+  String why = coldBoot ? "coldboot " : "";
+  if (frameChanged) why += "frame ";
+  if (headerHash != retained.displayHeaderHash) why += "header ";
+  if (tempHash != retained.displayTempHash) why += "temp ";
+  if (infoHash != retained.displayInfoHash) {
+    why += "info(";
+    bool first = true;
+    for (int i = 0; i < 6; ++i) {
+      if (infoParts[i] == lastInfoParts[i]) continue;
+      if (!first) why += ",";
+      why += kInfoPartNames[i];
+      first = false;
+    }
+    why += ") ";
+  }
+  memcpy(lastInfoParts, infoParts, sizeof(infoParts));
+  why.trim();
+  if (why.isEmpty()) why = "none";
+  Serial.printf("Display regions changed: %s\n", why.c_str());
+  if (!coldBoot && !frameChanged && dirty.empty()) {
     if (RELOD_DEBUG) Serial.println("E-ink refresh skipped: unchanged");
     retained.displayedCharger = charger.state;
     return;
   }
+  const bool fullRefresh = relod::needsFullRefresh(coldBoot, portal, frameChanged,
+      retained.displayPartialCount, RELOD_EPD_JD79661);
+  snprintf(refreshWhy, sizeof(refreshWhy), "%s%s", fullRefresh ? "full:" : "band:", why.c_str());
+  Serial.flush(); // Light sleep during the refresh can drop USB serial.
   if (!displayReady) {
     SPI.begin(19, -1, 4, 5);
     display.begin();
@@ -664,18 +956,40 @@ void renderDisplay(const String& stateText, const String& setupSsid = "") {
     drawDisplayContent(prefs.layout, coffee, temperature, "RH " + humidity + "%",
                        stateText, network, measured, opened, lowBattery);
   }
-  // The installed EPD API defaults to display(false), which leaves it awake.
-  display.display(true);
+#if RELOD_EPD_JD79661
+  if (!fullRefresh) {
+    display.displayBand(dirty);
+  } else
+#endif
+  {
+    // The installed EPD API defaults to display(false), which leaves it awake.
+    display.display(true);
+  }
   const auto outcome = display.timedOut ? Health::BusyTimeout :
       (display.refreshBusySeen ? Health::BusyCleared : Health::NoBusySeen);
   wakeHealth.set(Subsystem::Epd, outcome);
-  if (RELOD_DEBUG) Serial.printf("E-ink refresh: %s, update=%lu ms\n",
-      relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
+  if (RELOD_DEBUG) {
+    if (fullRefresh) Serial.printf("E-ink full refresh: %s, update=%lu ms\n",
+        relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
+    else Serial.printf("E-ink window refresh rows %d-%d: %s, update=%lu ms\n", dirty.top,
+        dirty.bottom, relod::healthText(outcome), static_cast<unsigned long>(display.refreshMs));
+  }
   if (display.timedOut) {
-    retained.displayRetryMs = monotonicMs() + kDayMs;
-    Serial.println("E-ink BUSY timeout; display disabled for 24 h or until reset.");
+    if (retained.displayFailures < 255) ++retained.displayFailures;
+    ++retained.displayTimeouts;
+    const uint64_t backoff = relod::displayBackoffMs(retained.displayFailures);
+    retained.displayRetryMs = monotonicMs() + backoff;
+    Serial.printf("E-ink BUSY timeout #%u; next refresh attempt in %lu s.\n",
+        static_cast<unsigned>(retained.displayFailures), static_cast<unsigned long>(backoff / 1000));
+    retained.displayFrameHash = 0; // Panel state unknown: the next refresh is a full one.
   } else {
-    retained.displayHash = hash;
+    retained.displayFailures = 0;
+    retained.displayFrameHash = frameHash;
+    retained.displayHeaderHash = headerHash;
+    retained.displayTempHash = tempHash;
+    retained.displayInfoHash = infoHash;
+    retained.displayPartialCount = fullRefresh ? 0 :
+        static_cast<uint8_t>(retained.displayPartialCount + 1);
     retained.displayedCharger = charger.state;
     if (!portal && outcome == Health::BusyCleared) {
       retained.displayedPreferencesRevision = prefs.revision;
@@ -730,10 +1044,22 @@ void syncClockIfDue() {
   sntp_set_time_sync_notification_cb([](struct timeval*) { timeSynced = true; });
   configTzTime(kTimeZone, "pool.ntp.org", "time.nist.gov");
   const uint32_t started = millis();
-  while (!timeSynced && millis() - started < 1200) delay(20);
+  while (!timeSynced && millis() - started < relod::kClockSyncWaitMs) delay(20);
   esp_sntp_stop();
   wakeHealth.set(Subsystem::Clock, timeSynced ? Health::Ok : Health::SyncFailed);
-  if (timeSynced) retained.timeSyncDueMs = monotonicMs() + kDayMs;
+  // After a miss, try again on a later network wake instead of six hours from now.
+  retained.timeSyncDueMs = monotonicMs() + (timeSynced ? kDayMs : relod::kClockRetryMs);
+}
+
+// Fallback clock: the measurement server's HTTP Date header (one-second precision).
+void setClockFromHttpDate(const String& header) {
+  if (validTime() || header.isEmpty()) return;
+  int64_t unixSeconds = 0;
+  if (!relod::parseHttpDate(header.c_str(), unixSeconds)) return;
+  const timeval now{static_cast<time_t>(unixSeconds), 0};
+  if (settimeofday(&now, nullptr) != 0) return;
+  wakeHealth.set(Subsystem::Clock, Health::Ok);
+  Serial.println("Clock set from server Date header.");
 }
 
 // --- Reporting: preserve sample identity and keep failed uploads queued for later ---
@@ -799,6 +1125,9 @@ String sampleBody(const Sample& sample, String& id) {
   doc["previous_http_status"] = retained.lastHttpStatus;
   doc["previous_post_ms"] = retained.lastPostMs;
   doc["previous_awake_ms"] = retained.lastAwakeMs;
+  doc["display_timeouts"] = retained.displayTimeouts;
+  doc["display_health"] = relod::healthText(retained.health.get(Subsystem::Epd));
+  doc["motion_arm_failures"] = retained.motionArmFailures;
   String body;
   serializeJson(doc, body);
   return body;
@@ -817,8 +1146,11 @@ void sendPending(uint32_t networkStarted) {
     if (!http.begin(client, kMeasurementUrl)) break;
     http.addHeader("Content-Type", "application/json");
     http.addHeader("Idempotency-Key", id); // Server support required for dedup.
+    const char* collected[] = {"Date"};
+    http.collectHeaders(collected, 1);
     const uint32_t started = millis();
     const int status = http.POST(body);
+    if (status > 0) setClockFromHttpDate(http.header("Date"));
     retained.lastPostMs = millis() - started;
     retained.lastHttpStatus = status;
     ++attempts;
@@ -1019,26 +1351,124 @@ Health checkFirmware() {
 }
 
 // --- Sleep preparation: put peripherals to sleep and arm motion/charger wake sources ---
-bool armMotionWake() {
+bool armMotionWake(int attempts) {
   if (!accelerometerReady) {
     if (accelerometerPresent) accelerometer.setMode(BMA400_MODE_LOW_POWER);
     return false;
   }
-  bma400_wakeup_conf config{};
-  config.wakeup_ref_update = BMA400_UPDATE_ONE_TIME;
-  config.sample_count = BMA400_SAMPLE_COUNT_2;
-  config.wakeup_axes_en = BMA400_AXIS_XYZ_EN;
-  config.int_wkup_threshold = 6;
-  config.int_chan = BMA400_INT_CHANNEL_1;
-  bool ok = accelerometer.setWakeupInterrupt(&config) == BMA400_OK;
-  ok = (accelerometer.setInterruptPinMode(BMA400_INT_CHANNEL_1, BMA400_INT_PUSH_PULL_ACTIVE_1) == BMA400_OK) && ok;
-  uint16_t status = 0;
-  accelerometer.getInterruptStatus(&status);
-  ok = (accelerometer.enableInterrupt(BMA400_AUTO_WAKEUP_EN, true) == BMA400_OK) && ok;
-  ok = (accelerometer.setMode(BMA400_MODE_LOW_POWER) == BMA400_OK) && ok;
-  delay(100); // Allow the 25 Hz low-power reference to settle.
-  // Level-sensitive wake must not be armed while the line is already high.
-  return ok && digitalRead(kMotionPin) == LOW;
+  // A hand still on the lid can trip the interrupt while arming. Retry briefly,
+  // re-taking the wake reference each time, before falling back to a re-arm timer.
+  for (int attempt = 0; attempt < attempts; ++attempt) {
+    if (attempt) {
+      accelerometer.setMode(BMA400_MODE_NORMAL);
+      delay(500);
+    }
+    bma400_wakeup_conf config{};
+    config.wakeup_ref_update = BMA400_UPDATE_ONE_TIME;
+    config.sample_count = BMA400_SAMPLE_COUNT_2;
+    config.wakeup_axes_en = BMA400_AXIS_XYZ_EN;
+    config.int_wkup_threshold = 6;
+    config.int_chan = BMA400_INT_CHANNEL_1;
+    bool ok = accelerometer.setWakeupInterrupt(&config) == BMA400_OK;
+    ok = (accelerometer.setInterruptPinMode(BMA400_INT_CHANNEL_1, BMA400_INT_PUSH_PULL_ACTIVE_1) == BMA400_OK) && ok;
+    uint16_t status = 0;
+    accelerometer.getInterruptStatus(&status);
+    ok = (accelerometer.enableInterrupt(BMA400_AUTO_WAKEUP_EN, true) == BMA400_OK) && ok;
+    ok = (accelerometer.setMode(BMA400_MODE_LOW_POWER) == BMA400_OK) && ok;
+    delay(100); // Allow the 25 Hz low-power reference to settle.
+    if (!ok) return false; // Configuration failure: retrying the same writes won't help.
+    // Level-sensitive wake must not be armed while the line is already high.
+    if (digitalRead(kMotionPin) == LOW) return true;
+  }
+  return false;
+}
+
+// --- Lid watch: keep catching lid movement for the rest of the wake ---
+// Armed once the lid check is done. armMotionWake() leaves the BMA400 in low-power
+// mode with auto-wakeup, so a movement raises INT1 and switches it to normal mode.
+// Time the motion interrupt was last armed with the lid still (0: not armed cleanly).
+uint32_t lidQuietSinceMs = 0;
+
+void rearmLidWatch() {
+  // A lid still moving leaves INT1 high: serviceLidWatch() retries.
+  lidQuietSinceMs = armMotionWake(1) ? max<uint32_t>(millis(), 1) : 0;
+}
+
+void startLidWatch() {
+  if (!accelerometerReady) return;
+  rearmLidWatch();
+  lidWatchArmed = true;
+}
+
+bool lidMotionFired() {
+  if (digitalRead(kMotionPin) == HIGH) return true;
+  // INT1 may be a short pulse; auto-wakeup leaves the BMA400 in normal mode, so
+  // check the mode too, at most every half second.
+  static uint32_t lastModeCheck = 0;
+  if (millis() - lastModeCheck < 500) return false;
+  lastModeCheck = millis();
+  uint8_t mode = 0;
+  return accelerometer.getMode(&mode) == BMA400_OK && mode == BMA400_MODE_NORMAL;
+}
+
+// Called while waiting (e-ink BUSY) and before deep sleep. On motion, sample the lid
+// for a moment so readAcceleration() records a closed-to-tilted opening, accept a
+// level lid as closed again, then re-arm for the next movement.
+void serviceLidWatch() {
+  if (!lidWatchArmed) return;
+  if (!lidMotionFired()) {
+    // No motion since the interrupt was armed with the lid still. If an opening is
+    // still open on record and the lid now reads level, it was closed (for example
+    // before the watch started): confirm it, so the next opening is recorded.
+    if (retained.lidEvents.openingActive && lidQuietSinceMs &&
+        millis() - lidQuietSinceMs >= kLidConfig.stableMs && readAcceleration() &&
+        relod::horizontal(acceleration, kLidConfig)) {
+      retained.lidEvents.confirmClosed();
+      if (lidWatchStats.closes < 255) ++lidWatchStats.closes;
+    }
+    return;
+  }
+  lidMotionDuringWake = true;
+  if (lidWatchStats.motions < 255) ++lidWatchStats.motions;
+  const bool hadOpened = retained.haveOpened;
+  const uint64_t openedBefore = retained.lastOpenedMs;
+  // Same rule as the wake-time lid check: a closed lid re-arms opening detection
+  // only after it has stayed level and still (LidGate), not on one flat sample.
+  relod::LidGate gate(kLidConfig);
+  bool closed = false;
+  const uint32_t started = millis();
+  // Sample until the movement settles: the lid is back level and still (the gate
+  // needs 750 ms), or an opening was recorded. Stopping at a fixed 1.5 s missed
+  // closes that took longer to settle, which left the next opening unrecorded.
+  bool opened = false;
+  do {
+    const bool ok = readAcceleration();
+    closed = gate.observe(acceleration, millis(), ok);
+    opened = retained.haveOpened && (!hadOpened || retained.lastOpenedMs != openedBefore);
+    if (closed || opened) break;
+    delay(50);
+  } while (millis() - started < kLidWatchSampleMs);
+  if (opened) {
+    lidOpenedDuringWake = true;
+    if (lidWatchStats.openings < 255) ++lidWatchStats.openings;
+  }
+  if (closed) {
+    retained.lidEvents.confirmClosed();
+    if (lidWatchStats.closes < 255) ++lidWatchStats.closes;
+  }
+  Serial.printf("Lid watch: motion, opened=%s, closed=%s\n", lidOpenedDuringWake ? "yes" : "no",
+      closed ? "yes" : "no");
+  rearmLidWatch();
+}
+
+// Before deep sleep: an opening seen during this wake, or a lid still tilted after
+// motion, gets the short lid follow-up so the new state is measured and shown.
+bool lidNeedsFollowup() {
+  if (!lidWatchArmed) return false;
+  serviceLidWatch();
+  const bool tilted = readAcceleration() && !relod::horizontal(acceleration, kLidConfig);
+  if (lidOpenedDuringWake) persistOpenedTime();
+  return lidOpenedDuringWake || (lidMotionDuringWake && tilted);
 }
 
 // EXT1 supports a separate wake level for each pin: watch for the opposite level.
@@ -1058,13 +1488,23 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   const uint64_t deadline = deadlineMs ? deadlineMs : monotonicMs() + sleepMs;
   sleepImager();
   stopWiFi();
-  const bool motionReady = armMotionWake();
+  lidWatchArmed = false;
+  const bool motionReady = armMotionWake(allowMotion ? 3 : 1);
+  BatteryDisplay::disableGpioWake(); // Only EXT1 and the timer may wake deep sleep.
   esp_sleep_disable_ext1_wakeup_io(0);
   bool motionArmed = false;
   if (allowMotion && motionReady) {
     motionArmed = esp_sleep_enable_ext1_wakeup_io(1ULL << kMotionPin, ESP_EXT1_WAKEUP_ANY_HIGH) == ESP_OK;
   }
   if (allowMotion) wakeHealth.set(Subsystem::Motion, motionArmed ? Health::Ok : Health::WakeFailed);
+  // Motion wake could not be armed: plan an early timer wake to try again rather than
+  // sleeping until the next scheduled report without lid detection.
+  const bool motionRearm = allowMotion && !motionArmed;
+  if (motionRearm) {
+    if (retained.motionArmFailures < 255) ++retained.motionArmFailures;
+  } else if (allowMotion) {
+    retained.motionArmFailures = 0;
+  }
   readCharger(); // Catch a plug/unplug that happened during the e-ink refresh.
   wakeHealth.set(Subsystem::Charger,
       charger.state == relod::ChargerState::Unknown ? Health::Unclassified : Health::Ok);
@@ -1078,7 +1518,11 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   const bool greenArmed = !backoff && armChargerPin(kChargerGreenPin, charger.greenMv);
   const bool expectedYellow = relod::chargerWakeLevel(charger.yellowMv) >= 0;
   const bool expectedGreen = relod::chargerWakeLevel(charger.greenMv) >= 0;
-  const bool retry = backoff || charger.state == relod::ChargerState::Unknown ||
+  // A charger reading that stays unclassified stops retrying after a few wakes instead
+  // of waking every five minutes indefinitely.
+  const bool unknownRetry = charger.state == relod::ChargerState::Unknown &&
+      retained.chargerRetryCount < relod::kMaxChargerRetries;
+  const bool retry = backoff || unknownRetry ||
       (expectedYellow && !yellowArmed) || (expectedGreen && !greenArmed);
   const bool missedRefresh = now >= retained.displayRetryMs &&
       charger.state != retained.displayedCharger;
@@ -1086,17 +1530,24 @@ void enterSleep(uint64_t sleepMs, bool allowMotion, uint64_t deadlineMs = 0) {
   uint64_t timerMs = remaining;
   if (retry) {
     timerMs = min(timerMs, relod::chargerRetryMs(retained.chargerRetryCount));
-    if (retained.chargerRetryCount < 5) ++retained.chargerRetryCount;
+    if (retained.chargerRetryCount < 255) ++retained.chargerRetryCount;
   } else {
-    retained.chargerRetryCount = 0;
+    if (charger.state != relod::ChargerState::Unknown) retained.chargerRetryCount = 0;
     if (missedRefresh) timerMs = min(timerMs, uint64_t(1000));
   }
+  if (motionRearm) timerMs = min(timerMs, relod::motionRearmMs(retained.motionArmFailures));
   retained.scheduledWakeMs = deadline; // Charger wakes cannot postpone report / lid-retry deadlines.
   retained.resumeMotion = allowMotion;
+  // Any early timer wake (charger retry, missed refresh or motion re-arm) only refreshes
+  // the header and re-arms wake sources, then resumes the same deadline.
   retained.chargerRetryWake = timerMs < remaining;
   esp_sleep_enable_timer_wakeup(timerMs * 1000ULL);
   logHealth();
   retained.lastAwakeMs = millis();
+  lastRefreshMs = display.refreshMs;
+  lastLightSleepMs = lightSleepMs;
+  snprintf(lastRefreshWhy, sizeof(lastRefreshWhy), "%s", refreshWhy);
+  lastLidWatchStats = lidWatchStats;
   Serial.printf("Charger: %s, yellow=%lu mV, green=%lu mV, wake=%s\n",
       chargerStateText(charger.state), static_cast<unsigned long>(charger.yellowMv),
       static_cast<unsigned long>(charger.greenMv), yellowArmed || greenArmed ? "on" : "off");
@@ -1187,7 +1638,10 @@ void setup() {
     return;
   }
   // 3c. Normal cycle: qualify the lid and take a distance sample only when stable.
-  retained.nextMotionMs = actionNow + 30000; // Bound repeated motion even when the lid never qualifies.
+  retained.nextMotionMs = actionNow + relod::kMotionCooldownMs; // Bound repeated motion even when the lid never qualifies.
+  // Each new lid movement gets its own set of follow-ups, even if an earlier
+  // long opening used them all up.
+  if (motionWake) retained.lidRetries = 0;
   const bool scheduledReportDue = actionNow >= retained.reportDueMs;
   if (scheduledReportDue) {
     retained.reportDueMs = actionNow + relod::kReportIntervalMs;
@@ -1198,6 +1652,12 @@ void setup() {
   Serial.printf("Lid acceleration: %.3f %.3f %.3f g; stable=%s\n", acceleration.x,
                 acceleration.y, acceleration.z, horizontal ? "yes" : "no");
   Serial.printf("Lid event: wake=%d, opened=%s\n", esp_sleep_get_wakeup_cause(), lastOpenedText().c_str());
+  // Printed here, not at boot: USB serial reconnects ~1.5 s after each wake.
+  Serial.printf("Reset reason=%d; previous wake: awake=%lu ms, refresh=%lu ms, light-sleep=%lu ms, regions=%s, lid watch: motions=%u openings=%u closes=%u\n",
+      static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(retained.lastAwakeMs),
+      static_cast<unsigned long>(lastRefreshMs), static_cast<unsigned long>(lastLightSleepMs),
+      lastRefreshWhy[0] ? lastRefreshWhy : "none", lastLidWatchStats.motions,
+      lastLidWatchStats.openings, lastLidWatchStats.closes);
   Sample sample{};
   const bool measured = horizontal && takeDistanceSample(sample);
   readClimate();
@@ -1209,19 +1669,21 @@ void setup() {
     retained.pending.push(sample);
     retained.pendingLid = false;
     retained.lidRetries = 0;
-    retained.nextMotionMs = monotonicMs() + 30000;
+    retained.nextMotionMs = monotonicMs() + relod::kMotionCooldownMs;
   } else {
     // Cold hardware starts in high-power idle, and firmware may have been
     // replaced while the previous image was still ranging. Initialize once
     // solely to issue a reliable sleep command; never start a range here.
     if (coldBoot && !horizontal) {
       imagerAttempted = true;
-      if (!imager.begin(0x29, Wire)) wakeHealth.set(Subsystem::Tof, Health::InitFailed);
+      if (!beginImager()) wakeHealth.set(Subsystem::Tof, Health::InitFailed);
       sleepImager();
     }
     ++retained.skipped;
     retained.pendingLid = true;
   }
+  // The lid check is done: watch for openings during Wi-Fi and the e-ink refresh.
+  startLidWatch();
   const String stateText = measured ? "Lid ready - measured" :
       (!accelerometerReady ? "Check lid sensor" :
        (horizontal ? "Range unavailable" : "Hold lid level and still"));
@@ -1230,8 +1692,22 @@ void setup() {
   const bool otaDue = relod::otaOpportunity(monotonicMs(), retained.otaDueMs,
       coldBoot, scheduledReportDue, measured, batteryReady, batterySoc, batteryVoltage);
   if (otaDue) retained.otaDueMs = monotonicMs() + kDayMs;
+  const bool useNetwork = measured || coldBoot || otaDue;
+  // Show the new reading before Wi-Fi, which can take up to 30 s. Keep the last known
+  // network line so the refresh after Wi-Fi is skipped when nothing else changed.
+  // Cold boots keep the original order so the setup portal can take over the screen.
+  if (useNetwork && !coldBoot) {
+    connectedForDisplay = retained.displayConnected;
+    wifiAttemptedForDisplay = retained.displayWifiAttempted;
+    ssidForDisplay = retained.displaySsid;
+    persistOpenedTime();
+    renderDisplay(stateText);
+    connectedForDisplay = false;
+    wifiAttemptedForDisplay = false;
+    ssidForDisplay = "Not connected";
+  }
   // Cold boot still offers setup/recovery even with a tilted or absent lid.
-  if (measured || coldBoot || otaDue) {
+  if (useNetwork) {
     if (connectWiFi()) {
       const uint32_t networkStarted = millis();
       syncClockIfDue();
@@ -1249,6 +1725,13 @@ void setup() {
   // 5. Save the opening time, refresh the screen, and schedule the next wake.
   stopWiFi(); // Display refresh does not need the radio.
   persistOpenedTime(); // Record openings with a valid clock even when Wi-Fi is skipped.
+  if (!useNetwork) {
+    // No Wi-Fi this wake: keep showing the last known network state, so the header
+    // icon does not flip and widen a band refresh to the whole screen.
+    connectedForDisplay = retained.displayConnected;
+    wifiAttemptedForDisplay = retained.displayWifiAttempted;
+    ssidForDisplay = retained.displaySsid;
+  }
   renderDisplay(stateText);
   if (updated) {
     // Sensors and display have already been put to sleep before rebooting.
@@ -1256,6 +1739,12 @@ void setup() {
     Serial.flush();
     ESP.restart();
     return;
+  }
+  // A lid opened during this wake (after its lid check) gets the short follow-up,
+  // like an opening that woke the board.
+  if (lidNeedsFollowup()) {
+    if (lidOpenedDuringWake) retained.lidRetries = 0;
+    retained.pendingLid = true;
   }
   const uint64_t sleepMs = relod::nextSleepMs(monotonicMs(), retained.reportDueMs,
                                              retained.pendingLid, retained.lidRetries);
