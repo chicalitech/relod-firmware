@@ -505,6 +505,20 @@ bool takeDistanceSample(Sample& sample) {
           sample.validZones += usable;
         }
       }
+      if (RELOD_DEBUG) {
+        // Zone diagnostics: how many zones report each target status, and row 4.
+        uint8_t byStatus[16] = {};
+        uint8_t noTarget = 0;
+        for (int i = 0; i < 64; ++i) {
+          ++byStatus[min<uint8_t>(ranging.target_status[i], 15)];
+          noTarget += ranging.nb_target_detected[i] == 0;
+        }
+        Serial.printf("ToF zones: no_target=%u status:", noTarget);
+        for (int st = 0; st < 16; ++st) if (byStatus[st]) Serial.printf(" %d=%u", st, byStatus[st]);
+        Serial.print(" row4 mm:");
+        for (int i = 32; i < 40; ++i) Serial.printf(" %d", ranging.distance_mm[i]);
+        Serial.println();
+      }
       outcome = sample.validZones >= kMinValidZones ? Health::Ok : Health::TooFewZones;
       sample.acceleration = acceleration;
       break;
