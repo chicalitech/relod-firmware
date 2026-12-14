@@ -2,7 +2,7 @@
 
 Production firmware for deployed Relod inventory containers.
 
-Production uses the SparkFun ESP32-C6 Thing Plus in `relod_sparkfun_v8_0/`, with Arduino through PlatformIO. XIAO remains a testing target. The firmware samples:
+Production uses the SparkFun ESP32-C6 Thing Plus in `relod_sparkfun_v8_0/`, with Arduino through PlatformIO. It is the only supported board; older XIAO and experiment sketches live on the `archive/legacy-sketches` branch. The firmware samples:
 
 - VL53L5CX 8x8 time-of-flight distance grid
 - Si7021 temperature and humidity
@@ -44,31 +44,18 @@ Open a serial monitor:
 platformio device monitor -d relod_sparkfun_v8_0 -b 115200
 ```
 
-## Arduino IDE
-
-The separate XIAO testing sketch is:
-
-```text
-relod_firmware/relod_firmware.ino
-```
-
-Open that `.ino` in Arduino IDE if you need the sketch workflow. Select the Seeed Studio XIAO ESP32-C6 board and make the libraries in `libraries/` available to Arduino IDE before compiling.
-
 ## Project Layout
 
 - `relod_sparkfun_v8_0/src/main.cpp` - production SparkFun entrypoint.
 - `relod_sparkfun_v8_0/platformio.ini` - production build configuration.
 - `relod_sparkfun_v8_0/VERSION` - release version source.
 - `docs/ota-release-runbook.md` - candidate publishing, hardware tests and promotion.
-- `relod_firmware/relod_firmware.ino` and root `platformio.ini` - XIAO testing target.
-- `libraries/` - vendored Arduino libraries required by the firmware.
 - `docs/measurement-payload.md` - current payload contract.
 - `docs/ota-safety.md` - OTA update guardrails.
-- `hello_world_test/` - separate toolchain smoke test for XIAO ESP32-C6.
 
-Historical sketches and old ESP-IDF files remain for reference. Use the explicit SparkFun project/environment for production builds.
+Historical sketches, the XIAO target and old ESP-IDF files were removed from `main`; they are preserved on the `archive/legacy-sketches` branch.
 
-SparkFun uses `default_16MB.csv` with two `0x640000`-byte OTA app slots. The separate XIAO testing target uses `ota_nofs_4MB.csv`.
+SparkFun uses `default_16MB.csv` with two `0x640000`-byte OTA app slots.
 
 ## Current Payload Direction
 

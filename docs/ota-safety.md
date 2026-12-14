@@ -4,8 +4,9 @@ Production SparkFun releases follow [the OTA release runbook](ota-release-runboo
 They require registered board/profile identity, a newer version, authenticated
 HTTPS, matching size and SHA-256, and hardware review before promotion.
 
-The remaining sections describe the separate legacy XIAO testing target. They
-do not define the SparkFun protocol-2 contract or permit a production rollout.
+The remaining sections describe the legacy XIAO transport, kept for reference only;
+that target now lives on the `archive/legacy-sketches` branch. They do not define
+the SparkFun protocol-2 contract or permit a production rollout.
 
 Firmware checks:
 

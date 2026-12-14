@@ -1,1 +1,0 @@
-Testing the ESP32 LittleFS Filesystem.
