@@ -1,7 +1,6 @@
 # Relod SparkFun firmware
 
-This is a separate SparkFun Thing Plus ESP32-C6 project. v7 and the repository's
-production XIAO sketch are unchanged. Open **this folder** with the VS Code
+This is the Relod firmware for the SparkFun Thing Plus ESP32-C6. Open **this folder** with the VS Code
 **ESP32 Arduino** profile, then choose the `sparkfun_c6` environment.
 
 ## Behavior
