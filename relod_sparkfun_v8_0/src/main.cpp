@@ -38,6 +38,7 @@
 #include "power_policy.h"
 #include "release_identity.h"
 #include "ota_policy.h"
+#include "traca_upload.h"
 
 extern const char otaRoots[] asm("_binary_certs_ota_roots_pem_start");
 
@@ -47,13 +48,21 @@ constexpr char kMeasurementUrl[] = "https://relod.fly.dev/measurement";
 constexpr char kMetadataUrl[] = "https://relod.fly.dev/latest_firmware";
 constexpr char kDisplaySettingsUrl[] = "https://relod.fly.dev/device/display-settings/check-in";
 constexpr char kDisplayPreferencesNamespace[] = "display-prefs";
+#ifdef RELOD_TRACA_HOST
+// TRACA builds upload to the TRACA Worker instead of relod.fly.dev. The device
+// credential is provisioned over USB into NVS; it is never compiled in.
+constexpr char kTracaObservationsUrl[] = "https://" RELOD_TRACA_HOST "/api/device/observations";
+constexpr char kTracaNamespace[] = "traca";
+constexpr uint32_t kTracaProvisionWindowMs = 8000;
+extern const char tracaRoots[] asm("_binary_certs_traca_roots_pem_start");
+#endif
 constexpr uint32_t kDisplaySettingsBudgetMs = 9000;
 constexpr size_t kDisplaySettingsMaxBytes = 768;
 constexpr char kTimeZone[] = "PST8PDT,M3.2.0,M11.1.0";
 constexpr uint64_t kDayMs = 24ULL * 60 * 60 * 1000;
 constexpr uint32_t kNetworkBudgetMs = 30000;
 constexpr uint32_t kGateWaitMs = 2000;
-constexpr uint32_t kRtcMagic = 0x524C0808;
+constexpr uint32_t kRtcMagic = 0x524C0809;
 constexpr uint8_t kMinValidZones = 8;
 constexpr int kMotionPin = 3;
 constexpr int kChargerYellowPin = 2;
@@ -242,6 +251,7 @@ struct Sample {
   relod::Vector3 acceleration;
   int16_t distance[64];
   uint8_t validZones;
+  int64_t measuredUnix; // Wall-clock capture time, frozen once known; 0 = unknown.
 };
 // RTC memory survives deep sleep, but is reset on cold boot or layout changes.
 // Increment kRtcMagic whenever this layout changes to reject incompatible data.
@@ -591,6 +601,7 @@ void readClimate() {
 void finishSample(Sample& sample) {
   sample.capturedMs = monotonicMs();
   sample.sequence = ++retained.sequence;
+  sample.measuredUnix = validTime() ? static_cast<int64_t>(time(nullptr)) : 0;
   // Never attach an old cached climate pair to a new POST.
   sample.temperature = currentTemperature;
   sample.humidity = currentHumidity;
@@ -1133,7 +1144,15 @@ String sampleBody(const Sample& sample, String& id) {
   return body;
 }
 
+#ifdef RELOD_TRACA_HOST
+void sendPendingTraca(uint32_t networkStarted);
+#endif
+
 void sendPending(uint32_t networkStarted) {
+#ifdef RELOD_TRACA_HOST
+  sendPendingTraca(networkStarted);
+  return;
+#endif
   // Total two POST attempts per wake, including backlog. No endless flush on
   // reconnect. Original sample IDs and timestamps survive all retries.
   uint8_t attempts = 0;
@@ -1190,6 +1209,173 @@ bool readSmallBody(HTTPClient& http, String& body, size_t maxBytes = 4096,
   return false;
 }
 
+#ifdef RELOD_TRACA_HOST
+// --- TRACA: authenticated batch upload with per-sample receipts ---
+String tracaToken() {
+  Preferences saved;
+  if (!saved.begin(kTracaNamespace, true)) return "";
+  const String token = saved.getString("token");
+  saved.end();
+  return relod::traca::validToken(token.c_str(), token.length()) ? token : "";
+}
+
+// Cold boot with a USB host attached: accept "traca-token <token>" or "traca-clear"
+// for a few seconds. The token is never echoed. Use scripts/traca_provision.py.
+void tracaProvisionWindow() {
+  const uint32_t started = millis();
+  while (!Serial && millis() - started < 3000) delay(20);
+  if (!Serial) return;
+  Serial.printf("TRACA_PROVISION_READY host=%s token=%s\n", RELOD_TRACA_HOST,
+                tracaToken().isEmpty() ? "missing" : "present");
+  String line;
+  while (millis() - started < kTracaProvisionWindowMs) {
+    while (Serial.available()) {
+      const int c = Serial.read();
+      if (c == '\r') continue;
+      if (c != '\n') {
+        if (line.length() < 128) line += static_cast<char>(c);
+        continue;
+      }
+      line.trim();
+      if (line.startsWith("traca-token ")) {
+        const String token = line.substring(12);
+        if (!relod::traca::validToken(token.c_str(), token.length())) {
+          Serial.println("TRACA_TOKEN_INVALID");
+        } else {
+          Preferences saved;
+          const bool ok = saved.begin(kTracaNamespace, false) &&
+                          saved.putString("token", token) == token.length();
+          saved.end();
+          Serial.println(ok && tracaToken() == token ? "TRACA_TOKEN_SAVED" : "TRACA_TOKEN_SAVE_FAILED");
+          return;
+        }
+      } else if (line == "traca-clear") {
+        Preferences saved;
+        if (saved.begin(kTracaNamespace, false)) saved.remove("token");
+        saved.end();
+        Serial.println("TRACA_TOKEN_CLEARED");
+        return;
+      }
+      line = "";
+    }
+    delay(20);
+  }
+}
+
+constexpr size_t kTracaBatch = sizeof(retained.pending.items) / sizeof(retained.pending.items[0]);
+static_assert(kTracaBatch <= 10, "TRACA accepts at most ten observations per request");
+
+void sendPendingTraca(uint32_t networkStarted) {
+  if (!retained.pending.count || !validTime()) return; // TLS and measuredAt need a clock.
+  if (millis() - networkStarted >= kNetworkBudgetMs - 12000) return;
+  const String token = tracaToken();
+  if (token.isEmpty()) {
+    Serial.println("TRACA: no device token; samples stay queued.");
+    return;
+  }
+  const int64_t now = static_cast<int64_t>(time(nullptr));
+  JsonDocument doc;
+  doc["schemaVersion"] = 1;
+  JsonArray observations = doc["observations"].to<JsonArray>();
+  char ids[kTracaBatch][40] = {};
+  bool included[kTracaBatch] = {};
+  for (uint8_t i = 0; i < retained.pending.count; ++i) {
+    Sample& sample = retained.pending.items[i];
+    // Freeze a capture time once the clock is known, so retries hash identically.
+    if (sample.measuredUnix < relod::traca::kEarliestUnix) {
+      sample.measuredUnix = now - static_cast<int64_t>((monotonicMs() - sample.capturedMs) / 1000);
+    }
+    char measuredAt[24];
+    if (!relod::traca::sendable(sample.measuredUnix, now) ||
+        !relod::traca::isoUtc(sample.measuredUnix, measuredAt, sizeof(measuredAt)) ||
+        !relod::traca::sampleId(deviceId.c_str(), retained.session, sample.sequence, ids[i],
+                                sizeof(ids[i]))) {
+      continue;
+    }
+    included[i] = true;
+    JsonObject o = observations.add<JsonObject>();
+    o["sampleId"] = ids[i];
+    o["measuredAt"] = measuredAt;
+    o["firmwareVersion"] = kVersion;
+    o["hardwareProfile"] = relod::traca::kHardwareProfile;
+    JsonObject distance = o["distance"].to<JsonObject>();
+    distance["unit"] = "mm";
+    JsonArray zones = distance["zones"].to<JsonArray>();
+    for (const auto mm : sample.distance) {
+      if (relod::traca::zoneUsable(mm)) zones.add(mm);
+      else zones.add(nullptr);
+    }
+    distance["quality"] = sample.validZones >= kMinValidZones ? "usable" : "invalid";
+    JsonObject environment = o["environment"].to<JsonObject>();
+    if (relod::traca::inRange(sample.temperature, -40, 125)) environment["temperatureC"] = sample.temperature;
+    else environment["temperatureC"] = nullptr;
+    if (relod::traca::inRange(sample.humidity, 0, 100)) environment["relativeHumidityPct"] = sample.humidity;
+    else environment["relativeHumidityPct"] = nullptr;
+    JsonObject power = o["battery"].to<JsonObject>();
+    if (relod::traca::inRange(sample.voltage, 0.01f, 6)) power["voltageV"] = sample.voltage;
+    else power["voltageV"] = nullptr;
+    if (std::isfinite(sample.soc) && sample.soc >= 0 && relod::traca::inRange(sample.voltage, 0.01f, 6))
+      power["stateOfChargePct"] = relod::traca::clampPercent(sample.soc);
+    else power["stateOfChargePct"] = nullptr;
+  }
+  if (observations.size() == 0) {
+    // Nothing TRACA would accept (too old or no time). Drop stale samples so they never block.
+    while (retained.pending.count &&
+           now - retained.pending.items[0].measuredUnix > relod::traca::kMaxSampleAgeS) {
+      retained.pending.pop();
+    }
+    return;
+  }
+  String body;
+  serializeJson(doc, body);
+  WiFiClientSecure client;
+  HTTPClient http;
+  client.setCACert(tracaRoots);
+  client.setHandshakeTimeout(5);
+  client.setTimeout(3000);
+  http.setConnectTimeout(4000);
+  http.setTimeout(3000);
+  http.setReuse(false);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  if (!http.begin(client, kTracaObservationsUrl)) return;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " + token);
+  const uint32_t started = millis();
+  const int status = http.POST(body);
+  retained.lastPostMs = millis() - started;
+  retained.lastHttpStatus = status;
+  String response;
+  const bool haveBody = status == 200 && readSmallBody(http, response, 4096);
+  http.end();
+  Serial.printf("TRACA POST %u samples: %d (%lu ms)\n", static_cast<unsigned>(observations.size()),
+                status, static_cast<unsigned long>(retained.lastPostMs));
+  if (status == 401 || status == 403) {
+    Serial.println("TRACA: device token refused; reprovision over USB. Samples stay queued.");
+    return;
+  }
+  if (!haveBody) return;
+  JsonDocument parsed;
+  if (deserializeJson(parsed, response) || !parsed["receipts"].is<JsonArray>()) return;
+  bool drop[kTracaBatch] = {};
+  for (JsonObject receipt : parsed["receipts"].as<JsonArray>()) {
+    const char* id = receipt["sampleId"] | "";
+    const auto outcome = relod::traca::classifyReceipt(receipt["status"].as<const char*>());
+    for (uint8_t i = 0; i < retained.pending.count; ++i) {
+      if (!included[i] || strcmp(ids[i], id) != 0) continue;
+      if (outcome == relod::traca::Receipt::Unknown) break;
+      drop[i] = true;
+      if (outcome == relod::traca::Receipt::Dropped)
+        Serial.printf("TRACA dropped %s: %s\n", id, receipt["code"] | "unknown");
+    }
+  }
+  uint8_t kept = 0;
+  for (uint8_t i = 0; i < retained.pending.count; ++i) {
+    if (!drop[i]) retained.pending.items[kept++] = retained.pending.items[i];
+  }
+  retained.pending.count = kept;
+}
+#endif
+
 bool decodeDisplayPreferences(const String& body, relod::DisplayPreferences& out) {
   if (body.length() > kDisplaySettingsMaxBytes) return false;
   JsonDocument doc;
@@ -1226,6 +1412,10 @@ void loadDisplayPreferences() {
 }
 
 void syncDisplayPreferences(uint32_t networkStarted) {
+#ifdef RELOD_TRACA_HOST
+  (void)networkStarted;
+  return; // TRACA has no display-settings check-in yet; keep the saved snapshot.
+#endif
   if (!validTime() || millis() - networkStarted + kDisplaySettingsBudgetMs >= kNetworkBudgetMs) return;
   Preferences saved;
   if (!saved.begin(kDisplayPreferencesNamespace, true)) return;
@@ -1313,6 +1503,11 @@ bool installVerifiedFirmware(const String& url, const String& expectedHash, uint
 
 // Caller reserves the daily opportunity before attempting Wi-Fi, including failures.
 Health checkFirmware() {
+#ifdef RELOD_TRACA_HOST
+  // relod.fly.dev OTA would replace this build with a relod.app image, and TRACA's
+  // signed OTA is not implemented for this board. Flash TRACA builds over USB.
+  return Health::NoUpdate;
+#endif
   WiFiClientSecure client;
   HTTPClient http;
   if (!configureOtaHttp(http, client)) return Health::ClockInvalid;
@@ -1564,6 +1759,9 @@ void setup() {
   Serial.begin(115200);
   if (RELOD_DEBUG) delay(1500);
   coldBoot = esp_reset_reason() != ESP_RST_DEEPSLEEP;
+#ifdef RELOD_TRACA_HOST
+  if (coldBoot) tracaProvisionWindow();
+#endif
   const uint64_t now = monotonicMs();
   if (coldBoot || retained.magic != kRtcMagic) {
     retained = Retained{};

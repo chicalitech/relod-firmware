@@ -40,6 +40,8 @@ jobs:
           mkdir -p build
           c++ -std=c++17 -Wall -Wextra -Werror -I relod_sparkfun_v8_0/include relod_sparkfun_v8_0/tests/power_policy_test.cpp -o build/policy-test
           ./build/policy-test
+          c++ -std=c++17 -Wall -Wextra -Werror -I relod_sparkfun_v8_0/include relod_sparkfun_v8_0/tests/traca_upload_test.cpp -o build/traca-upload-test
+          ./build/traca-upload-test
 
       - name: Install pinned PlatformIO Core
         run: python -m pip install platformio==6.1.19
