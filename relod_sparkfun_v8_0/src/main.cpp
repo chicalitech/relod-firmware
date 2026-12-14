@@ -477,6 +477,10 @@ bool takeDistanceSample(Sample& sample) {
     }
   }
   const uint32_t started = millis();
+  // The first frame after startRanging() reports status 6 ("wrap-around not
+  // performed") in every zone, so it never passes the zone filter. Discard it
+  // and use the next frame (~67 ms later at 15 Hz).
+  bool firstFrame = true;
   while (imagerRunning && millis() - started < 1000) {
     const bool readOk = readAcceleration();
     if (!gate.observe(acceleration, millis(), readOk)) {
@@ -487,6 +491,11 @@ bool takeDistanceSample(Sample& sample) {
       if (!imager.getRangingData(&ranging)) {
         outcome = Health::ReadFailed;
         delay(50);
+        continue;
+      }
+      if (firstFrame) {
+        firstFrame = false;
+        delay(20);
         continue;
       }
       const bool finalReadOk = readAcceleration();
