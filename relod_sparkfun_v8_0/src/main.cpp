@@ -16,9 +16,6 @@
 #include <Wire.h>
 #include <SPI.h>
 #include <SparkFun_VL53L5CX_Library.h>
-#include <SparkFun_BMA400_Arduino_Library.h>
-#include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
-#include <Adafruit_Si7021.h>
 #include <Adafruit_ThinkInk.h>
 #include <Fonts/FreeSans9pt7b.h>
 #include <Fonts/FreeSansBold9pt7b.h>
@@ -28,6 +25,7 @@
 #include <esp_rtc_time.h>
 #include <esp_sleep.h>
 #include <driver/rtc_io.h>
+#include "sensors.h"
 #include <esp_sntp.h>
 #include <mbedtls/sha256.h>
 #include <time.h>
@@ -289,9 +287,9 @@ RTC_DATA_ATTR bool tofFirmwareResident = false;
 // --- Per-wake objects and scratch data (recreated after every deep-sleep wake) ---
 SparkFun_VL53L5CX imager;
 VL53L5CX_ResultsData ranging;
-BMA400 accelerometer;
-SFE_MAX1704X battery(MAX1704X_MAX17048);
-Adafruit_Si7021 climate;
+sensors::Bma400 accelerometer;
+sensors::Max17048 battery;
+sensors::Si7021 climate;
 BatteryDisplay display;
 bool accelerometerPresent = false;
 bool accelerometerReady = false, imagerAttempted = false, imagerRunning = false;
@@ -334,12 +332,13 @@ bool validTime() { return time(nullptr) >= 1704067200; }
 // --- Lid qualification: remember openings, then require level and still before ranging ---
 bool readAcceleration() {
   if (!accelerometerReady) return false;
-  if (accelerometer.getSensorData() != BMA400_OK) {
+  sensors::Acceleration reading{};
+  if (!accelerometer.read(reading)) {
     wakeHealth.set(Subsystem::Lid, Health::ReadFailed);
     return false;
   }
   wakeHealth.set(Subsystem::Lid, Health::Ok);
-  acceleration = {accelerometer.data.accelX, accelerometer.data.accelY, accelerometer.data.accelZ};
+  acceleration = {reading.x, reading.y, reading.z};
   const float magnitude = std::sqrt(acceleration.x * acceleration.x +
       acceleration.y * acceleration.y + acceleration.z * acceleration.z);
   const bool validGravity = std::isfinite(magnitude) && magnitude >= 0.90f && magnitude <= 1.10f;
@@ -367,16 +366,11 @@ bool waitForStableLid(relod::LidGate& gate) {
 
 void initAccelerometer() {
   for (int attempt = 0; attempt < 2 && !accelerometerReady; ++attempt) {
-    accelerometerReady = accelerometer.beginI2C(BMA400_I2C_ADDRESS_DEFAULT) == BMA400_OK;
+    accelerometerReady = accelerometer.begin(); // reset, +/-2 g, 100 Hz, normal mode
     if (!accelerometerReady) delay(50);
   }
   accelerometerPresent = accelerometerReady;
-  if (accelerometerReady) {
-    accelerometerReady = accelerometer.setRange(BMA400_RANGE_2G) == BMA400_OK &&
-                         accelerometer.setODR(BMA400_ODR_100HZ) == BMA400_OK &&
-                         accelerometer.setMode(BMA400_MODE_NORMAL) == BMA400_OK;
-    delay(30);
-  }
+  if (accelerometerReady) delay(30); // first 100 Hz samples
   if (!accelerometerReady) {
     wakeHealth.set(Subsystem::Lid, accelerometerPresent ? Health::ConfigFailed : Health::InitFailed);
   }
@@ -563,12 +557,12 @@ void readBattery() {
     return;
   }
   // Preserve the fuel gauge's ongoing estimate across ESP32 sleep cycles.
-  batteryVoltage = battery.getVoltage();
-  batterySoc = battery.getSOC();
+  batteryVoltage = battery.voltage();
+  batterySoc = battery.soc();
   const bool valid = std::isfinite(batteryVoltage) && batteryVoltage > 0 &&
       std::isfinite(batterySoc) && batterySoc >= 0 && batterySoc <= 100;
   wakeHealth.set(Subsystem::Gauge, valid ? Health::Ok : Health::InvalidRead);
-  if (coldBoot) battery.setThreshold(20);
+  if (coldBoot) battery.setAlertThreshold(20);
 }
 
 void readClimate() {
@@ -578,8 +572,8 @@ void readClimate() {
     wakeHealth.set(Subsystem::Climate, Health::InitFailed);
     return;
   }
-  const float temperature = climate.readTemperature();
-  const float humidity = climate.readHumidity();
+  float temperature = NAN, humidity = NAN;
+  climate.read(temperature, humidity);
   const bool valid = retained.climate.update(temperature, humidity, monotonicMs());
   wakeHealth.set(Subsystem::Climate, valid ? Health::Ok : Health::InvalidRead);
   if (valid) {
@@ -1361,29 +1355,20 @@ Health checkFirmware() {
 // --- Sleep preparation: put peripherals to sleep and arm motion/charger wake sources ---
 bool armMotionWake(int attempts) {
   if (!accelerometerReady) {
-    if (accelerometerPresent) accelerometer.setMode(BMA400_MODE_LOW_POWER);
+    if (accelerometerPresent) accelerometer.setMode(sensors::Bma400::LowPower);
     return false;
   }
   // A hand still on the lid can trip the interrupt while arming. Retry briefly,
   // re-taking the wake reference each time, before falling back to a re-arm timer.
   for (int attempt = 0; attempt < attempts; ++attempt) {
     if (attempt) {
-      accelerometer.setMode(BMA400_MODE_NORMAL);
+      accelerometer.setMode(sensors::Bma400::Normal);
       delay(500);
     }
-    bma400_wakeup_conf config{};
-    config.wakeup_ref_update = BMA400_UPDATE_ONE_TIME;
-    config.sample_count = BMA400_SAMPLE_COUNT_2;
-    config.wakeup_axes_en = BMA400_AXIS_XYZ_EN;
-    config.int_wkup_threshold = 6;
-    config.int_chan = BMA400_INT_CHANNEL_1;
-    bool ok = accelerometer.setWakeupInterrupt(&config) == BMA400_OK;
-    ok = (accelerometer.setInterruptPinMode(BMA400_INT_CHANNEL_1, BMA400_INT_PUSH_PULL_ACTIVE_1) == BMA400_OK) && ok;
-    uint16_t status = 0;
-    accelerometer.getInterruptStatus(&status);
-    ok = (accelerometer.enableInterrupt(BMA400_AUTO_WAKEUP_EN, true) == BMA400_OK) && ok;
-    ok = (accelerometer.setMode(BMA400_MODE_LOW_POWER) == BMA400_OK) && ok;
-    delay(100); // Allow the 25 Hz low-power reference to settle.
+    // Wake on any-axis motion over 6 x 8 mg = 48 mg, against a reference taken once.
+    const bool ok = accelerometer.armWakeup(6) &&
+                    accelerometer.setMode(sensors::Bma400::LowPower);
+    delay(140); // Mode switch (1/25 Hz) plus the 2-sample low-power reference.
     if (!ok) return false; // Configuration failure: retrying the same writes won't help.
     // Level-sensitive wake must not be armed while the line is already high.
     if (digitalRead(kMotionPin) == LOW) return true;
@@ -1415,8 +1400,8 @@ bool lidMotionFired() {
   static uint32_t lastModeCheck = 0;
   if (millis() - lastModeCheck < 500) return false;
   lastModeCheck = millis();
-  uint8_t mode = 0;
-  return accelerometer.getMode(&mode) == BMA400_OK && mode == BMA400_MODE_NORMAL;
+  sensors::Bma400::Mode mode = sensors::Bma400::Sleep;
+  return accelerometer.getMode(mode) && mode == sensors::Bma400::Normal;
 }
 
 // Called while waiting (e-ink BUSY) and before deep sleep. On motion, sample the lid
