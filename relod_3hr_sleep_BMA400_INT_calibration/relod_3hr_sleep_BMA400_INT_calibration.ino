@@ -162,6 +162,38 @@ void setup() {
 
   Wire.begin();
   Wire.setClock(100000);
+
+  // 1.1) Espera hasta 3s a que abra el Serial Monitor
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 3000) delay(10);
+  // 1.2) Limpia cualquier basura en el buffer
+  while (Serial.available()) Serial.read();
+
+  // 2) Prompt de recalibración (solo aquí)
+  Serial.println();
+  Serial.println(F("**** MODO RECALIBRACION ****"));
+  Serial.println(F(" Presiona 'r' y ENTER en 5s para recalibrar"));
+  bool doRecal = false;
+  t0 = millis();
+  while (millis() - t0 < 5000) {
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c=='r' || c=='R') {
+        doRecal = true;
+        break;
+      }
+    }
+    delay(50);
+  }
+  if (doRecal) {
+    Serial.println(F("🗑 Borrando calibraciones previas..."));
+    // limpia flags y prefs
+    prefs.begin("relod", false);
+    prefs.remove("xtalk");       // just blow away the Xtalk profile
+    prefs.remove("offset");      // if you also saved an offset there
+    prefs.end();
+    delay(500);          // un momento para soltar la tecla
+  }
   initSensors();
   // Setup GPIO2 as the wakeup source for deep sleep
   esp_deep_sleep_enable_gpio_wakeup(1 << INTERRUPT_PIN, ESP_GPIO_WAKEUP_GPIO_HIGH);
@@ -182,6 +214,16 @@ bool firstRun = true; // Flag to check if it's the first run
 
 void loop() {
   float temperature, humidity, acc_x, acc_y, acc_z;
+
+  // Disable Wi-Fi before reading analog input to avoid conflict
+  // WiFi.mode(WIFI_OFF);
+
+    // anywhere in your loop check for a “delete” command:
+  // if (Serial.available() && Serial.read()=='d') {
+  //   prefs.remove("xtalk");
+  //   Serial.println("🗑 Xtalk data erased; reboot to recalibrate.");
+  //   ESP.restart();
+  // }
 
   int analogValue_pin3 = analogRead(3);
   int analogValue_pin1 = analogRead(1);
@@ -226,7 +268,7 @@ void loop() {
 
   delay(100); // Short delay to allow the sensor to wake up
   processRangingData();
-  Serial.println("Out of process ranging data loop");
+
   // Attempt to stop ranging before setting sleep mode
   myImager.stopRanging();
   Serial.println("Ranging stopped.");
@@ -300,40 +342,100 @@ void setupWiFi() {
 
 void initSensors() {
 
-  // 1) Bring up I²C at 400 kHz
+  Serial.println(F(">> initSensors"));
+
+  // 1) Bring up I²C at 400 kHz (reliable for large writes)
   Wire.begin();
   Wire.setClock(400000);
   Serial.println(F(">> I²C at 400 kHz"));
 
-  // 2) Initialize the VL53L5CX
-  if (!myImager.begin(0x29, Wire)) {
-    Serial.println(F("❌ VL53L5CX not found!"));
-    while (1) delay(500);
+  // 2) Start the sensor at address 0x29
+  constexpr uint8_t L5_ADDR = 0x29;
+  if (!myImager.begin(L5_ADDR, Wire)) {
+    Serial.printf("❌ VL53L5CX not found @0x%02X\n", L5_ADDR);
+    while (1) {
+      delay(500);
+      Serial.println(F("  waiting for VL53L5CX…"));
+    }
   }
   Serial.println(F("✔ VL53L5CX begin() succeeded"));
 
+  // 3) Confirm the device is connected
   if (!myImager.isConnected()) {
     Serial.println(F("❌ VL53L5CX isConnected() failed!"));
     while (1) delay(500);
   }
   Serial.println(F("✔ VL53L5CX isConnected() OK"));
 
-  // 3) Wake the sensor (in case it was sleeping)
+  // 4) Wake it up (in case it was sleeping)
+  Serial.println(F("▶︎ Waking VL53L5CX"));
   myImager.setPowerMode(SF_VL53L5CX_POWER_MODE::WAKEUP);
   delay(10);
-  Serial.println(F("✔ VL53L5CX is awake"));
-
-  // 4) Force full 8×8 resolution
-  myImager.setResolution(8 * 8);
-  Serial.println(F("▶︎ Resolution set to 8×8"));
-
-  // 5) Start continuous ranging
-  if (myImager.startRanging()) {
-    Serial.println(F("▶︎ Ranging started"));
-  } else {
-    Serial.println(F("❌ Failed to start ranging"));
+  if (myImager.getPowerMode() != SF_VL53L5CX_POWER_MODE::WAKEUP) {
+    Serial.println(F("❌ Failed to wake VL53L5CX!"));
     while (1) delay(500);
   }
+  Serial.println(F("✔ VL53L5CX is awake"));
+
+  // 5) Force 8×8 resolution (plugin requires 64 zones)
+  // Serial.println(F("▶︎ Setting resolution to 8×8"));
+  // myImager.setResolution(8 * 8);
+
+  // 6) Start/stop ranging to ensure the engine is “live”
+  // Serial.println(F("▶︎ Waking ranging engine"));
+  // myImager.startRanging();
+  // delay(50);
+  // myImager.stopRanging();
+  // Serial.println(F("   …engine active"));
+
+  // 7) Xtalk flow (store or fresh calibrate)
+  prefs.begin("relod", false);
+  if (prefs.getBytesLength("xtalk") == XTALK_DATA_SIZE) {
+    // Already calibrated → just reapply
+    prefs.getBytes("xtalk", xtalkData, XTALK_DATA_SIZE);
+    vl53l5cx_set_caldata_xtalk(myImager.Dev, xtalkData);
+    Serial.println(F("✔ Loaded saved Xtalk"));
+  } else {
+    // First‐time calibration: MUST use EXACTLY 600 mm, reflectance=18
+    static constexpr uint16_t XTALK_DISTANCE_MM = 600;  // ← 600 mm, not 700
+    static constexpr uint8_t  XTALK_SAMPLES     = 4;
+    static constexpr uint8_t  XTALK_REFLECTANCE = 18;   // 18 % gray card
+
+    Serial.println(F("⚙️  Starting Xtalk calibration—"));
+    Serial.println(F("   * Use FLAT 18% gray card @600 mm (covers entire 8×8)"));
+    Serial.print  (F("   * Distance = ")); Serial.print(XTALK_DISTANCE_MM); Serial.println(F(" mm"));
+    Serial.print  (F("   * Samples = "));   Serial.println(XTALK_SAMPLES);
+    Serial.print  (F("   * Reflectance = ")); Serial.print(XTALK_REFLECTANCE); Serial.println(F("%"));
+
+    // ← Correct parameter order: (distance, samples, reflectance)
+    uint8_t status = vl53l5cx_calibrate_xtalk(
+      myImager.Dev,
+      XTALK_DISTANCE_MM,
+      XTALK_SAMPLES,
+      XTALK_REFLECTANCE
+    );
+    Serial.print(F("   calibrate_xtalk status = "));
+    Serial.println(status);
+
+    if (status == 0) {
+      Serial.println(F("⚙️  Retrieving calibrated Xtalk buffer…"));
+      status = vl53l5cx_get_caldata_xtalk(myImager.Dev, xtalkData);
+      Serial.print(F("   get_caldata_xtalk status = "));
+      Serial.println(status);
+      if (status == 0) {
+        prefs.putBytes("xtalk", xtalkData, XTALK_DATA_SIZE);
+        Serial.println(F("✔ Calibrated Xtalk saved to NVS"));
+      } else {
+        Serial.println(F("‼️ get_caldata_xtalk failed. No Xtalk saved."));
+      }
+    } else {
+      Serial.println(F("‼️ Calibration plugin returned non-zero. No Xtalk saved."));
+    }
+    myImager.stopRanging();
+  }
+
+  // 8) Resume normal ranging and continue with other inits
+  myImager.startRanging();
 
   // Initialize Si7021 sensor
   Serial.println("Si7021 test!");
