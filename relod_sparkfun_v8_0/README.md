@@ -42,7 +42,10 @@ This is the Relod firmware for the SparkFun Thing Plus ESP32-C6. Open **this fol
    While BUSY is asserted and the radio is off, the CPU light-sleeps until BUSY
    clears (not in debug builds). A bounded BUSY handler backs off display work after a timeout: 1 min, 5 min,
    15 min, 1 h, then 2 h, reset by any successful refresh. Reset/power cycling
-   also clears it.
+   also clears it. A tilted or moving lid right after an opening keeps the normal
+   status line while lid follow-up wakes remain; "Hold lid level and still" appears
+   only after they run out, so a quick follow-up measurement doesn't cost a second
+   redraw just to clear the hint.
 7. Put the BMA400 into low-power mode and arm motion wake only if its interrupt
    line is inactive, retrying up to three times about 0.6 s apart. If it still
    cannot be armed, wake early (30 s, backing off to 10 min) to try again instead
@@ -101,8 +104,10 @@ for setup/recovery without taking a range. Wi-Fi uses modem sleep after connecti
 and does not force maximum TX power. Validate connection reliability and energy
 per report on the real router before adopting more aggressive radio tuning.
 
-HTTP connection, TLS handshake, and read timeouts are 4 s, 5 s, and 3 s. The normal
-reporting loop does not start another POST after 18 s of its 30 s planning budget.
+HTTP connection, TLS handshake, and read timeouts are 4 s, 5 s, and 7 s (the read
+timeout was 3 s, which the first POST after a quiet spell kept hitting). The normal
+reporting loop does not start another POST after 14 s of its 30 s planning budget,
+so a worst-case attempt (16 s) still ends inside it.
 These are stage limits and a scheduling budget, not a hard preemptive wall-clock
 deadline for every DNS/header parsing failure inside the network libraries.
 There is no delay after the final failed attempt, no error-triggered reboot loop,

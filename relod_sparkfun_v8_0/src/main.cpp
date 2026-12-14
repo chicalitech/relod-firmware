@@ -52,6 +52,10 @@ constexpr size_t kDisplaySettingsMaxBytes = 768;
 constexpr char kTimeZone[] = "PST8PDT,M3.2.0,M11.1.0";
 constexpr uint64_t kDayMs = 24ULL * 60 * 60 * 1000;
 constexpr uint32_t kNetworkBudgetMs = 30000;
+// One POST at worst: 4 s connect + 5 s TLS handshake + 7 s read. An attempt starts
+// only if it can finish inside the network budget.
+constexpr uint32_t kPostWorstCaseMs = 16000;
+constexpr char kStateNormal[] = "Lid ready - measured";
 constexpr uint32_t kGateWaitMs = 2000;
 constexpr uint32_t kRtcMagic = 0x524C0808;
 constexpr uint8_t kMinValidZones = 8;
@@ -802,7 +806,7 @@ void drawStatusCard(bool showClimate, const String& temp, const String& humidity
   displayText(openedDay, 8, top + 28, 112, nullptr);
   displayText(measuredPart, divider + 5, top + 28, 112, nullptr);
   // Bottom line, left: what needs attention (battery first, then a lid/range problem).
-  const bool normalState = state == "Lid ready - measured";
+  const bool normalState = state == kStateNormal;
   if (lowBattery || !normalState) {
     display.setTextColor(lowBattery ? alertColor : EPD_BLACK);
     displayText(lowBattery ? "LOW BATTERY" : state, 8, top + 37, 112, nullptr);
@@ -1068,9 +1072,11 @@ void configureHttp(HTTPClient& http, WiFiClientSecure& client) {
   // separate deployment prerequisite; SHA-256 is not server authentication.
   client.setInsecure();
   client.setHandshakeTimeout(5); // seconds, unlike HTTPClient's millisecond API
-  client.setTimeout(3000);
+  // 7 s read timeout: the first POST after a quiet spell was timing out at 3 s
+  // (likely the server waking up), costing a second TLS connection and retry.
+  client.setTimeout(7000);
   http.setConnectTimeout(4000);
-  http.setTimeout(3000);
+  http.setTimeout(7000);
   http.setReuse(false);
 }
 
@@ -1078,9 +1084,11 @@ bool configureOtaHttp(HTTPClient& http, WiFiClientSecure& client) {
   if (!validTime()) return false; // Certificate validity needs a plausible clock.
   client.setCACert(otaRoots);
   client.setHandshakeTimeout(5);
-  client.setTimeout(3000);
+  // 7 s read timeout: the first POST after a quiet spell was timing out at 3 s
+  // (likely the server waking up), costing a second TLS connection and retry.
+  client.setTimeout(7000);
   http.setConnectTimeout(4000);
-  http.setTimeout(3000);
+  http.setTimeout(7000);
   http.setReuse(false);
   http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
   return true;
@@ -1137,7 +1145,7 @@ void sendPending(uint32_t networkStarted) {
   // Total two POST attempts per wake, including backlog. No endless flush on
   // reconnect. Original sample IDs and timestamps survive all retries.
   uint8_t attempts = 0;
-  while (retained.pending.count && attempts < 2 && millis() - networkStarted < kNetworkBudgetMs - 12000) {
+  while (retained.pending.count && attempts < 2 && millis() - networkStarted < kNetworkBudgetMs - kPostWorstCaseMs) {
     String id;
     const String body = sampleBody(retained.pending.items[0], id);
     WiFiClientSecure client;
@@ -1161,7 +1169,7 @@ void sendPending(uint32_t networkStarted) {
       retained.pending.pop();
     } else {
       if (!relod::retryableHttp(status) || attempts == 2 || status == 429) break;
-      if (millis() - networkStarted >= kNetworkBudgetMs - 12250) break;
+      if (millis() - networkStarted >= kNetworkBudgetMs - kPostWorstCaseMs - 250) break;
       delay(250);
     }
   }
@@ -1684,7 +1692,13 @@ void setup() {
   }
   // The lid check is done: watch for openings during Wi-Fi and the e-ink refresh.
   startLidWatch();
-  const String stateText = measured ? "Lid ready - measured" :
+  // A tilted or moving lid is normal right after an opening, and a follow-up wake
+  // usually measures it seconds later. Showing "Hold lid level" only to replace it on
+  // the next wake costs a second 30 s e-ink redraw, so keep the normal line while
+  // follow-ups remain and show the hint only once they run out.
+  const bool lidSettling = accelerometerReady && !horizontal &&
+      retained.lidRetries < relod::kMaxLidRetries;
+  const String stateText = (measured || lidSettling) ? kStateNormal :
       (!accelerometerReady ? "Check lid sensor" :
        (horizontal ? "Range unavailable" : "Hold lid level and still"));
   // 4. Send eligible measurements, then consider OTA within the remaining budget.
