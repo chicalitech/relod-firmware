@@ -173,6 +173,29 @@ server. Validate a CA/bundle or signed manifest before production OTA rollout.
 No server metadata, remote deployment, board flash, or hardware jumper is changed
 by building this project.
 
+## Sensor drivers
+
+`src/sensors.{h,cpp}` holds small I2C drivers for the BMA400, Si7021 and
+MAX17048, replacing the SparkFun BMA400, SparkFun MAX1704x, Adafruit Si7021 and
+Adafruit Unified Sensor libraries. They send the same register settings as
+before (+/-2 g, 100 Hz, auto-wakeup threshold 6 on INT1 push-pull active high,
+alert threshold 20 %), and drop waits and reads the firmware didn't need:
+
+- BMA400: no 10 ms waits after each mode change (the caller already waits 30 ms
+  after start, and 140 ms after arming, as before), and no range re-read per sample.
+- Si7021: no reset, serial-number or revision reads on every wake (a reset only
+  happens if the sensor doesn't report its default settings), and temperature is
+  read from the humidity conversion (0xE0) instead of a second 20 ms conversion.
+  Humidity readings now check the sensor's CRC.
+- Short I2C reads count as failures instead of returning stale bytes.
+
+This saves about 13 KB of flash and roughly 90 ms of waiting per wake.
+
+`extra_scripts/patch_vl53l5cx.py` patches the pinned VL53L5CX library before
+each build so its two firmware-answer wait loops give up (after 2 s and 5 s)
+instead of spinning forever when the sensor stops answering. The build fails if
+the library code changes and the patch no longer applies.
+
 ## Wiring and build
 
 Keep v7 production wiring: EPD MOSI=4, CS=5, DC=17, RESET=16, BUSY=18, SCK=19;
