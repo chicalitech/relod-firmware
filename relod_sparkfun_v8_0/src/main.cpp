@@ -585,6 +585,8 @@ void readBattery() {
   const bool valid = std::isfinite(batteryVoltage) && batteryVoltage > 0 &&
       std::isfinite(batterySoc) && batterySoc >= 0 && batterySoc <= 100;
   wakeHealth.set(Subsystem::Gauge, valid ? Health::Ok : Health::InvalidRead);
+  if (RELOD_DEBUG) Serial.printf("Battery: %.3f V, SoC %.2f%%%s\n", batteryVoltage, batterySoc,
+                                 valid ? "" : " (invalid)");
   if (coldBoot) battery.setAlertThreshold(20);
 }
 
